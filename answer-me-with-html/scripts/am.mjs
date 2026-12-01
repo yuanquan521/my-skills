@@ -40,7 +40,7 @@ var BASE_CSS = `/* Answer me with HTML base \u2014 uses theme variables only, ne
 html, body { margin: 0; padding: 0; }
 body {
   background: var(--bg); color: var(--ink);
-  font-family: var(--font-sans); font-size: var(--am-fs-body); line-height: 1.75;
+  font-family: var(--font-sans); font-size: var(--am-fs-body); line-height: 1.8;
   -webkit-font-smoothing: antialiased;
 }
 code, pre, kbd { font-family: var(--font-mono); }
@@ -78,10 +78,10 @@ code, pre, kbd { font-family: var(--font-mono); }
 .am-sub { margin: 4px 0 0; color: var(--ink-2); }
 .am-head-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; font-size: var(--am-fs-small); color: var(--ink-2); }
 .am-head-meta b { font-family: var(--font-mono); font-weight: 400; color: var(--ink-3); margin-inline-end: 6px; }
-.am-intro { margin-top: 12px; max-width: 80ch; }
+.am-intro { margin-top: 12px; }
 
 /* \u2500\u2500 sheet template \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
-.am-sheet { max-width: 1680px; margin: 0 auto; padding: 32px 28px 40px; }
+.am-sheet { max-width: 1840px; margin: 0 auto; padding: 28px 24px 36px; }
 .am-frame { position: relative; }
 .am-grid {
   display: grid; grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr));
@@ -119,9 +119,9 @@ code, pre, kbd { font-family: var(--font-mono); }
 .am-md > :first-child { margin-top: 0; }
 .am-md > :last-child { margin-bottom: 0; }
 .am-md { overflow-wrap: break-word; }
-.am-md p { margin: 0 0 14px; }
-.am-md ul, .am-md ol { margin: 0 0 14px; padding-inline-start: 1.5em; }
-.am-md li + li { margin-top: 6px; }
+.am-md p { margin: 0 0 16px; }
+.am-md ul, .am-md ol { margin: 0 0 16px; padding-inline-start: 1.5em; }
+.am-md li + li { margin-top: 8px; }
 .am-md h3, .am-md h4 { margin: 24px 0 10px; font-weight: 600; line-height: 1.4; }
 .am-md h3 { font-size: var(--am-fs-heading); }
 .am-md h4 { font-size: var(--am-fs-lead); }
@@ -581,8 +581,8 @@ body.am-has-reply-bar { padding-block-end: 72px; }
 }
 
 /* \u2500\u2500 doc template \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500 */
-.am-doc { max-width: 1504px; margin: 0 auto; padding: 64px 32px 72px; }
-.am-doc .am-panel-body { padding: 24px 28px 28px; }
+.am-doc { max-width: 1840px; margin: 0 auto; padding: 56px 28px 64px; }
+.am-doc .am-panel-body { padding: 22px 24px 26px; }
 .am-doc .am-panel-body > * + * { margin-top: 20px; }
 .am-doc-layout { position: relative; }
 /* The outline rail: a zero-height sticky strip whose child hangs 8px outside the body on the chosen side. "start" and "end" are
@@ -2348,8 +2348,8 @@ var paper_default = {
   css: `${serifByLanguage("--font-serif", LANGUAGE_SERIF_HEAD)}
 & .am-head h1, & .am-panel-head h2, & .am-md, & .am-intro, & .am-callout { font-family: var(--font-serif); }
 & .am-head h1 { font-weight: 600; letter-spacing: 0; }
-& .am-md p, & .am-md li, & .am-md blockquote, & .am-intro { font-size: var(--am-fs-lead); line-height: 1.75; }
-& .am-md p { margin-bottom: 12px; }
+& .am-md p, & .am-md li, & .am-md blockquote, & .am-intro { font-size: var(--am-fs-lead); line-height: 1.8; }
+& .am-md p { margin-bottom: 16px; }
 & .am-md table { font-family: var(--font-sans); }`
 };
 
@@ -4266,17 +4266,17 @@ var Mn = O.lex;
 // src/themes/type-scale.js
 var SCALE = Object.freeze({ min: 0.8, max: 1.5, step: 0.05 });
 var SIZES = Object.freeze({
-  title: 34,
-  stat: 24,
-  lead: 18,
-  heading: 22,
-  body: 18,
-  text: 17,
-  code: 16,
-  small: 16,
-  fine: 15,
-  label: 14,
-  tick: 12.5
+  title: 38,
+  stat: 26,
+  lead: 20,
+  heading: 24,
+  body: 20,
+  text: 18.5,
+  code: 17,
+  small: 16.5,
+  fine: 15.5,
+  label: 14.5,
+  tick: 13
 });
 var DRAWING = Object.freeze({
   node: SIZES.text,

@@ -38,13 +38,13 @@
     },
     {
       "id": 4,
-      "prompt": "生成一份适合长时间阅读的视频网页笔记，包含完整章节解释、章节时间线和对比表格。字体要清楚，宽屏不要两侧大量留白，手机也能阅读。",
-      "expected_output": "使用 template: doc、style: off，通过默认渲染器生成页面。正文按章节展开，时间线用作章节索引，保留可读字号、宽屏自适应宽度和手机换行。",
+      "prompt": "生成一份适合长时间阅读的视频网页笔记，包含完整章节解释、章节时间线、流程图和对比表格。回答要简洁符合 ASD-STE100，字体要大点、宽屏不要两侧留白太多，手机也能阅读。",
+      "expected_output": "使用 template: doc 并保持默认 STE 检查（style: 80，零警告），以内置时间线、流程图和表格为主呈现结构与对比，辅以简短直白的 STE 段落。使用默认 20px 正文字号、1840px 宽屏自适应布局与手机端无溢出换行。",
       "files": [],
       "expectations": [
-        "Uses template: doc and style: off for sustained reading; explains the requested chapters in paragraphs outside a compact timeline index, with depth chosen for each topic.",
-        "Uses built-in timeline and table components and keeps the renderer's default readable sizing.",
-        "Renderer regression passes: node answer-me-with-html/evals/check-readability.mjs checks computed font sizes, line height, document width and mobile overflow in light and dark modes."
+        "Uses template: doc and keeps STE checks enabled (default style: 80, resolved to 0 warnings) instead of bypassing with style: off.",
+        "Leads with built-in diagrams/charts/timeline/tables and pairs them with concise ASD-STE100 prose (short sentences, active voice, consistent terms, no filler).",
+        "Renderer regression passes: node answer-me-with-html/evals/check-readability.mjs verifies >=20px body text, >=18.5px table/timeline text, wide viewport utilization up to 1840px, and zero mobile overflow in light and dark modes."
       ]
     },
     {

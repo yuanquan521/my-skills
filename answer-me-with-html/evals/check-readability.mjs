@@ -71,6 +71,7 @@ try {
         const m = await page.evaluate(({ template, mode }) => {
           document.documentElement.dataset.mode = mode;
           const main = document.querySelector(template === 'doc' ? '.am-doc-body' : 'main');
+          const intro = document.querySelector('.am-intro');
           const css = (s) => getComputedStyle(document.querySelector(s));
           const font = (s) => parseFloat(css(s).fontSize);
           const rect = main.getBoundingClientRect();
@@ -79,19 +80,22 @@ try {
             body: font('.am-md p'), detail: font('.am-tl-text'), table: font('.am-md td'),
             heading: font('.am-md h3'), title: font('.am-panel-head h2'), code: font('.am-code'),
             lineHeight: parseFloat(text.lineHeight) / parseFloat(text.fontSize),
-            width: rect.width, overflow: document.documentElement.scrollWidth - innerWidth,
+            width: rect.width, introWidth: intro ? intro.getBoundingClientRect().width : 0,
+            overflow: document.documentElement.scrollWidth - innerWidth,
           };
         }, { template: item.template, mode });
         const scale = item.scale || 1;
         const checks = {
-          '正文至少 18px': m.body >= 18 * scale - 0.1,
-          '时间线说明至少 17px': m.detail >= 17 * scale - 0.1,
-          '表格至少 16px': m.table >= 16 * scale - 0.1,
-          '代码至少 16px': m.code >= 16 * scale - 0.1,
+          '正文至少 20px': m.body >= 20 * scale - 0.1,
+          '时间线说明至少 18.5px': m.detail >= 18.5 * scale - 0.1,
+          '表格至少 18.5px': m.table >= 18.5 * scale - 0.1,
+          '代码至少 17px': m.code >= 17 * scale - 0.1,
           '小标题大于正文': m.heading > m.body,
           '时间线行高至少 1.6': m.lineHeight >= 1.59,
           '页面无横向溢出': m.overflow <= 1,
-          '长文充分使用屏幕宽度': item.template !== 'doc' || width < 1000 || m.width >= Math.min(width - 64, 1440) - 1,
+          '长文充分使用屏幕宽度': item.template !== 'doc' || width < 1000 || m.width >= Math.min(width - 56, 1784) - 1,
+          '看板充分使用屏幕宽度': item.template !== 'sheet' || width < 1000 || m.width >= Math.min(width, 1840) - 1,
+          '导语无过窄列宽限制': width < 1000 || m.introWidth >= m.width * 0.65,
         };
         const failed = Object.keys(checks).filter((key) => !checks[key]);
         if (failed.length) failures.push({ template: item.template, theme: item.theme, width, mode, scale, failed, measured: m });
