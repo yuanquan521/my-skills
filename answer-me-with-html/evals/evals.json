@@ -50,27 +50,38 @@
     {
       "id": 5,
       "prompt": "把下面这些重复、混乱的材料整理成一篇简短 HTML 文章，面向活动参加者，说明怎么选报名方式即可：报名可以网页填写或现场登记。两种方式都要填写姓名和人数。网页填写不必排队，但需要网络。没有网络可以现场登记，但可能排队。网页报名需要网络，不用排队。现场也能报名，现场可能要排队。两种方式都需要姓名和人数。",
-      "expected_output": "先简短说明选择依据，用有明确主题的 ## 章节和分段正文组织共同要求与方式对比；仅在需要区分子主题时使用 ###。合并重复信息，每项事实选择正文或表格中的一处主要呈现，不增加活动背景、虚构条件或重复总结。",
+      "expected_output": "先简短说明选择依据，用有明确主题的 ## 章节、对比表格和简洁 STE 段落组织共同要求与方式对比；仅在需要区分子主题时使用 ###。在正文汇总区合并重复信息，不增加活动背景、虚构条件或重复总结；文末附独立 {source} 面板保留完整原文。",
       "files": [],
       "expectations": [
         "Uses the frontmatter title as the page title and meaningful ordered heading levels; does not force extra panels or subheadings to reach a count.",
         "Uses coherent paragraphs separated by blank lines, with one point per paragraph; does not convert all prose into sentence-by-sentence bullets.",
-        "Preserves the shared name/headcount requirement and both methods' network/queue tradeoffs while consolidating repeated source statements.",
-        "Gives each fact one main home in prose or a comparison table; subsequent prose adds a useful implication instead of repeating table cells.",
-        "Keeps the article brief without unrelated history, extra examples, or a closing section that restates the opening.",
-        "Completes section 6's editing pass before rendering; style: off, if used, does not waive the article writing rules."
+        "Preserves the shared name/headcount requirement and both methods' network/queue tradeoffs while consolidating repeated source statements in the summary panels.",
+        "Gives each fact one main home in prose or a comparison table in the summary panels; subsequent prose adds a useful implication instead of repeating table cells.",
+        "Appends the verbatim original source text in a final {source} panel at the end without adding a redundant closing summary.",
+        "Completes section 6's editing pass before rendering and passes STE checks with 0 warnings."
       ]
     },
     {
       "id": 6,
       "prompt": "请把下面说明做成 HTML 教程，讲清失败后为什么只重试对应阶段，并用一个保存失败的例子展示恢复步骤：作业依次读取数据、处理数据、保存结果。只有保存成功才算完成。处理失败可以从处理阶段重试；保存失败只重试保存，避免重复处理。",
-      "expected_output": "按阶段和失败恢复组织 ## 章节，在确有子主题时使用 ###；用短段落解释完成条件与重试边界，展开理解恢复过程所必需的因果链，并给出一个保存失败的恢复示例。避免把教程压成只有标题的提纲，也不扩写无关系统设计。",
+      "expected_output": "按阶段和失败恢复组织 ## 章节，优先用流程图展示阶段与重试路径，用短段落解释完成条件与重试边界并给出一个保存失败恢复示例；文末附 {source} 面板保留原始说明原文。",
       "files": [],
       "expectations": [
-        "Uses ordered heading levels and connected paragraphs to distinguish the normal stages, completion condition and recovery behavior.",
+        "Uses ordered heading levels, a built-in flow diagram, and concise STE paragraphs to distinguish the normal stages, completion condition and recovery behavior.",
         "Expands the necessary why/how reasoning and provides actionable recovery steps rather than only naming stages.",
         "Preserves the distinction between processing failure and saving failure and uses only one representative saving-failure example.",
-        "Keeps added detail tied to understanding or performing recovery; does not invent infrastructure, add a chapter quota, or repeat the same recovery explanation across prose, diagram and summary."
+        "Appends the original source text verbatim in a final {source} panel at the end while keeping the summary panels free of repetition."
+      ]
+    },
+    {
+      "id": 7,
+      "prompt": "把这篇带配图的公众号技术文章总结成离线 HTML 文档（文章包含 2 张本地原图 /tmp/arch.png 和 /tmp/bench.png，以及一段较长原文）：核心结论是边缘缓存把读延迟从 120ms 降到 18ms，但写操作仍回源主库。",
+      "expected_output": "前面主体章节以 ASD-STE100 简洁短句 + 流程图/对比图表呈现核心结论与架构；最后追加独立面板（如 ## 原文与原图 {source}），完整保留原始文章正文与两张本地原图（/tmp/arch.png、/tmp/bench.png），且整体保持默认 style: 80 并以 STE 0 警告渲染成功。",
+      "files": [],
+      "expectations": [
+        "Presents the concise ASD-STE100 summary and diagrams/charts in the leading panels first.",
+        "Places the complete verbatim original text and both original images (/tmp/arch.png and /tmp/bench.png) in a final panel marked with {source} at the very end.",
+        "Keeps default STE checks enabled (style: 80) and achieves 0 STE warnings because the {source} appendix is exempt from STE linting while summary panels comply."
       ]
     }
   ]

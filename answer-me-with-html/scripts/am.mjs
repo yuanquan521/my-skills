@@ -10093,7 +10093,7 @@ function minSpan(panel) {
 }
 function sheet({ meta, introHtml, panels, language }) {
   const cols = Math.max(1, Math.min(Number(meta.cols) || 3, 12));
-  const sized = panels.map((p) => p.attrs.span === void 0 && minSpan(p) > 1 ? { ...p, attrs: { ...p.attrs, span: Math.min(minSpan(p), cols) } } : p);
+  const sized = panels.map((p) => p.attrs.span === void 0 ? p.attrs.source ? { ...p, attrs: { ...p.attrs, span: cols } } : minSpan(p) > 1 ? { ...p, attrs: { ...p.attrs, span: Math.min(minSpan(p), cols) } } : p : p);
   const spans = fillRows(sized, cols);
   const placed = sized.map((p, i) => ({ ...p, attrs: { ...p.attrs, span: spans[i] } }));
   const nums = Array.from({ length: 8 }, (_2, i) => i + 1);
@@ -10103,7 +10103,7 @@ ${headHtml(meta, introHtml, language)}
 <div class="am-frame">
 ${ruler("top", nums)}${ruler("bottom", nums)}${ruler("left", letters)}${ruler("right", letters)}
 <div class="am-grid" style="--cols: ${cols}">
-${placed.map((p, i) => panelHtml(p, { cols, hints: { span: panels[i].attrs.span } })).join("\n")}
+${placed.map((p, i) => panelHtml(p, { cols, hints: { span: panels[i].attrs.span ?? (panels[i].attrs.source ? cols : void 0) } })).join("\n")}
 </div>
 </div>
 </main>`;
@@ -10305,7 +10305,7 @@ function formatWarning(w2) {
 function lintDoc(doc2, language) {
   const warnings = [];
   const family = ruleFamily(language);
-  const blocks = [...doc2.intro, ...doc2.panels.flatMap((p) => p.blocks)];
+  const blocks = [...doc2.intro, ...doc2.panels.filter((p) => !p.attrs?.source).flatMap((p) => p.blocks)];
   for (const b of blocks) {
     if (b.type === "md") lintMarkdown(b.text, b.line, warnings, family);
     else if (b.lang === "callout") lintMarkdown(b.text, b.line + 1, warnings, family);
@@ -14274,7 +14274,7 @@ A -> B
 <div>any content</div>
 \`\`\`
 
-- "## " starts a panel; the ID is optional (A to Z are assigned automatically, then P27, P28 ...). A capital letter and a space before a capitalized word is read as the ID: write "## B A Miss Goes Unseen" to keep the word "A". An ID you write yourself must be unique: a panel that declares P27 takes the ID an automatic P27 would get, so write one or the other. span is a hint: the page sizes panels to fit their content, so wide tables and diagrams need no span. Write span only for a panel that must stand out.
+- "## " starts a panel; the ID is optional (A to Z are assigned automatically, then P27, P28 ...). A capital letter and a space before a capitalized word is read as the ID: write "## B A Miss Goes Unseen" to keep the word "A". An ID you write yourself must be unique: a panel that declares P27 takes the ID an automatic P27 would get, so write one or the other. span is a hint: the page sizes panels to fit their content, so wide tables and diagrams need no span. Write span only for a panel that must stand out. Add {source} on a final verbatim source-text/images appendix panel to skip STE checks on it and span full width in sheet mode.
 - An image on its own line, ![what it shows](path), becomes a captioned figure and is embedded in the page; see am help image.
 - Math in text: $x^2$ is inline; a block is a line with only $$, the TeX, and a line with only $$ (or one line: $$ E = mc^2 $$). Put a long formula in a block: a block scrolls
   inside its panel, and an inline formula may wrap after = or +. \\$ writes a dollar sign. The TeX is typeset when the page is made (Temml): no script, no network.
