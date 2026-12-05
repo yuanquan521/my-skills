@@ -71,6 +71,7 @@ workstation tool upsert "Ghostty" \
   --os Mac \
   --category 终端 \
   --tool-url https://ghostty.org \
+  --desc "GPU 加速的原生终端模拟器" \
   --group "终端工具" \
   --create-group
 

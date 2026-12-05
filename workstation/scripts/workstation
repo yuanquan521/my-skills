@@ -628,7 +628,7 @@ def cmd_tool_ls(args: argparse.Namespace) -> None:
         tools = [
             t
             for t in tools
-            if q in f"{t.get('title', '')} {t.get('category', '')} {t.get('url', '')} {groups.get(t.get('groupId') or '', '')}".lower()
+            if q in f"{t.get('title', '')} {t.get('category', '')} {t.get('description', '')} {t.get('url', '')} {groups.get(t.get('groupId') or '', '')}".lower()
         ]
     for t in tools:
         t["groupTitle"] = groups.get(t.get("groupId") or "", "")
@@ -641,7 +641,8 @@ def cmd_tool_ls(args: argparse.Namespace) -> None:
             state = "弃用" if t.get("discarded") else ("正在使用" if t.get("collection") == "using" else "关注清单")
             grp = f" [{t['groupTitle']}]" if t.get("groupTitle") else ""
             url = f" -> {t['url']}" if t.get("url") else ""
-            print(f"- {t['title']}{grp} ({state} · {t.get('os')} · {t.get('category') or '未分类'}){url}  [id={t['id']}]")
+            desc = f" — {t['description']}" if t.get("description") else ""
+            print(f"- {t['title']}{grp} ({state} · {t.get('os')} · {t.get('category') or '未分类'}){url}{desc}  [id={t['id']}]")
 
     output(tools, args.json, fmt)
 
@@ -668,6 +669,10 @@ def build_tool_payload(client: WorkstationClient, args: argparse.Namespace, for_
         body["url"] = ""
     if args.icon_url is not None:
         body["iconUrl"] = args.icon_url.strip()
+    if args.desc is not None:
+        body["description"] = args.desc.strip()
+    elif for_create:
+        body["description"] = ""
     if args.group is not None:
         body["groupId"] = None if args.group == "" else resolve_tool_group_id(client, args.group, args.create_group)
     return body
@@ -1694,6 +1699,7 @@ def build_parser() -> argparse.ArgumentParser:
         tp.add_argument("--category", help="工具分类（默认：效率）")
         tp.add_argument("--tool-url", "--link", dest="tool_url", help="工具官网或仓库 URL（http/https）")
         tp.add_argument("--icon-url", help="自定义图标 URL（可选）")
+        tp.add_argument("--desc", help="工具简介或使用说明（可选）")
         tp.add_argument("--group", help="所属工具集合名称或 ID")
         tp.add_argument("--create-group", action="store_true", help="集合不存在时自动创建")
         tp.set_defaults(func=handler)
@@ -1706,6 +1712,7 @@ def build_parser() -> argparse.ArgumentParser:
     t_up.add_argument("--category")
     t_up.add_argument("--tool-url", "--link", dest="tool_url")
     t_up.add_argument("--icon-url")
+    t_up.add_argument("--desc", help="工具简介或使用说明")
     t_up.add_argument("--group", help="工具集合名称/ID；传空字符串移出集合")
     t_up.add_argument("--create-group", action="store_true")
     t_up.set_defaults(func=cmd_tool_update)
