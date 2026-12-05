@@ -45,6 +45,34 @@ MACHINE_OS_ALIASES = {
     "windows": "Windows",
 }
 
+CHILD_ALIASES = {
+    "older": "older",
+    "大宝": "older",
+    "younger": "younger",
+    "二宝": "younger",
+}
+
+CHILD_LABELS = {"older": "大宝", "younger": "二宝"}
+
+SUBJECT_ALIASES = {
+    "chinese": "chinese", "语文": "chinese",
+    "math": "math", "数学": "math",
+    "english": "english", "英语": "english",
+    "physics": "physics", "物理": "physics",
+    "chemistry": "chemistry", "化学": "chemistry",
+    "history": "history", "历史": "history",
+    "geography": "geography", "地理": "geography",
+    "biology": "biology", "生物": "biology",
+    "music": "music", "音乐": "music",
+    "computing": "computing", "计算机": "computing",
+}
+
+SUBJECT_LABELS = {
+    "chinese": "语文", "math": "数学", "english": "英语", "physics": "物理",
+    "chemistry": "化学", "history": "历史", "geography": "地理", "biology": "生物",
+    "music": "音乐", "computing": "计算机",
+}
+
 
 class CLIError(Exception):
     pass
@@ -257,6 +285,44 @@ def normalize_machine_os(raw: str) -> str:
     if mapped:
         return mapped
     return cleaned
+
+
+def normalize_child_id(raw: str) -> str:
+    mapped = CHILD_ALIASES.get(raw.strip().lower())
+    if not mapped:
+        raise CLIError(f"不支持的孩子标识 '{raw}'，可选值：older（大宝）/ younger（二宝）。")
+    return mapped
+
+
+def normalize_subject_id(raw: str) -> str:
+    mapped = SUBJECT_ALIASES.get(raw.strip().lower())
+    if not mapped:
+        opts = " / ".join(f"{k}({v})" for k, v in SUBJECT_LABELS.items())
+        raise CLIError(f"不支持的学科 '{raw}'，可选值：{opts}。")
+    return mapped
+
+
+def resolve_skill_collection_id(client: WorkstationClient, ref: str, create_if_missing: bool = False) -> str:
+    ref_clean = ref.strip()
+    if not ref_clean:
+        return ""
+    cols = client.request("GET", "/api/skill-collections").get("items", [])
+    for c in cols:
+        if ref_clean == c.get("id") or ref_clean.lower() == str(c.get("title", "")).strip().lower():
+            return c["id"]
+    if create_if_missing:
+        created = client.request("POST", "/api/skill-collections", {"title": ref_clean, "description": "", "source": ""})
+        return created["id"]
+    raise CLIError(f"未找到 Skill 集合 '{ref}'（可加 --create-collection 自动创建）。")
+
+
+def read_text_arg(inline: str | None, file_path: str | None) -> str | None:
+    if file_path:
+        try:
+            return Path(file_path).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            raise CLIError(f"无法读取文件 {file_path}: {exc}") from exc
+    return inline
 
 
 # -------------------------- Command Handlers -------------------------- #
@@ -808,6 +874,651 @@ def cmd_task_archive(args: argparse.Namespace, restore: bool = False) -> None:
     output(res, args.json, lambda d: print(f"已{verb}：{d['title']} [id={d['id']}]"))
 
 
+# ---- Foods (饮食集合) ---- #
+
+
+def cmd_food_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/foods").get("items", [])
+    if not args.archived:
+        items = [f for f in items if not f.get("archived")]
+    if args.query:
+        q = args.query.lower()
+        items = [f for f in items if q in f"{f.get('title', '')} {f.get('method', '')}".lower()]
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("没有匹配的饮食条目。")
+            return
+        for f in rows:
+            lines = [ln.strip() for ln in str(f.get("method") or "").splitlines() if ln.strip()]
+            preview = f" — {lines[0][:40]}" if lines else " — 做法待补充"
+            print(f"- {f['title']} ({len(lines)}步){preview}  [id={f['id']}]")
+
+    output(items, args.json, fmt)
+
+
+def cmd_food_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    method = read_text_arg(args.method, args.method_file)
+    created = client.request("POST", "/api/foods", {"title": args.title.strip(), "method": (method or "").strip()})
+    output(created, args.json, lambda d: print(f"已添加饮食条目：{d['title']} [id={d['id']}]"))
+
+
+def cmd_food_upsert(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = [f for f in client.request("GET", "/api/foods").get("items", []) if not f.get("archived")]
+    method = read_text_arg(args.method, args.method_file)
+    existing = next((f for f in items if str(f.get("title", "")).strip().lower() == args.title.strip().lower()), None)
+    if existing:
+        body: dict[str, Any] = {"title": args.title.strip(), "version": existing["version"]}
+        if method is not None:
+            body["method"] = method.strip()
+        updated = client.request("PATCH", f"/api/foods/{urllib.parse.quote(existing['id'])}", body)
+        updated["_action"] = "updated"
+        output(updated, args.json, lambda d: print(f"已更新已有饮食条目：{d['title']} [id={d['id']}]"))
+    else:
+        created = client.request("POST", "/api/foods", {"title": args.title.strip(), "method": (method or "").strip()})
+        created["_action"] = "created"
+        output(created, args.json, lambda d: print(f"已新建饮食条目：{d['title']} [id={d['id']}]"))
+
+
+def cmd_food_update(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/foods").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "饮食条目")
+    body: dict[str, Any] = {"version": target["version"]}
+    if args.title is not None:
+        body["title"] = args.title.strip()
+    method = read_text_arg(args.method, args.method_file)
+    if method is not None:
+        body["method"] = method.strip()
+    if len(body) == 1:
+        raise CLIError("请至少提供一个要修改的字段。")
+    updated = client.request("PATCH", f"/api/foods/{urllib.parse.quote(target['id'])}", body)
+    output(updated, args.json, lambda d: print(f"已更新饮食条目：{d['title']} [id={d['id']}]"))
+
+
+def cmd_food_archive(args: argparse.Namespace, restore: bool = False) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/foods").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "饮食条目")
+    act = "restore" if restore else "archive"
+    res = client.request("POST", f"/api/foods/{urllib.parse.quote(target['id'])}/{act}", {"version": target["version"]})
+    verb = "恢复" if restore else "归档"
+    output(res, args.json, lambda d: print(f"已{verb}饮食条目：{d['title']} [id={d['id']}]"))
+
+
+# ---- Travel Records (旅游记录) ---- #
+
+
+def resolve_travel_target(items: list[dict[str, Any]], ref: str) -> dict[str, Any]:
+    wrapped = [{**item, "title": item.get("place", "")} for item in items]
+    matched = resolve_item_by_id_or_title(wrapped, ref, "旅游地点")
+    return next(i for i in items if i["id"] == matched["id"])
+
+
+def cmd_travel_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/travel-records").get("items", [])
+    if args.status != "all":
+        items = [t for t in items if t.get("status") == args.status]
+    if args.query:
+        q = args.query.lower()
+        items = [t for t in items if q in f"{t.get('place', '')} {t.get('highlights', '')} {t.get('plan', '')}".lower()]
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("没有匹配的旅游记录。")
+            return
+        for t in rows:
+            st = "去过啦" if t.get("status") == "visited" else "心动想去"
+            months = f" {t['startMonth']}-{t['endMonth']}月" if t.get("startMonth") and t.get("endMonth") else ""
+            hl = f" — {t['highlights'][:40]}" if t.get("highlights") else ""
+            print(f"- {t['place']} [{st}{months}]{hl}  [id={t['id']}]")
+
+    output(items, args.json, fmt)
+
+
+def cmd_travel_recommend(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    data = client.request("GET", "/api/travel-records/recommendations")
+
+    def fmt(d: dict[str, Any]) -> None:
+        items = d.get("items") or []
+        print(f"当前月份：{d.get('currentMonth')} 月（推荐 {len(items)} 处）")
+        for item in items:
+            print(f"- {item['place']} ({item.get('reason') or ''})  [id={item['id']}]")
+
+    output(data, args.json, fmt)
+
+
+def build_travel_payload(args: argparse.Namespace, for_create: bool, version: int | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if version is not None:
+        body["version"] = version
+    if for_create or getattr(args, "place", None) is not None:
+        body["place"] = (args.place or "").strip()
+    if args.status is not None:
+        body["status"] = args.status
+    elif for_create:
+        body["status"] = "wish"
+    if args.start_month is not None or args.end_month is not None:
+        if (args.start_month is None) != (args.end_month is None):
+            raise CLIError("--start-month 与 --end-month 必须成对提供。")
+        body["startMonth"] = args.start_month
+        body["endMonth"] = args.end_month
+    elif getattr(args, "clear_months", False):
+        body["startMonth"] = None
+        body["endMonth"] = None
+    if args.highlights is not None:
+        body["highlights"] = args.highlights.strip()
+    elif for_create:
+        body["highlights"] = ""
+    if args.plan is not None:
+        body["plan"] = args.plan.strip()
+    elif for_create:
+        body["plan"] = ""
+    return body
+
+
+def cmd_travel_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    body = build_travel_payload(args, for_create=True)
+    created = client.request("POST", "/api/travel-records", body)
+    output(created, args.json, lambda d: print(f"已记录旅游地点：{d['place']} [{d['status']}] [id={d['id']}]"))
+
+
+def cmd_travel_upsert(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/travel-records").get("items", [])
+    existing = next((t for t in items if str(t.get("place", "")).strip().lower() == args.place.strip().lower()), None)
+    if existing:
+        body = build_travel_payload(args, for_create=False, version=existing["version"])
+        updated = client.request("PATCH", f"/api/travel-records/{urllib.parse.quote(existing['id'])}", body)
+        updated["_action"] = "updated"
+        output(updated, args.json, lambda d: print(f"已更新已有旅游地点：{d['place']} [id={d['id']}]"))
+    else:
+        body = build_travel_payload(args, for_create=True)
+        created = client.request("POST", "/api/travel-records", body)
+        created["_action"] = "created"
+        output(created, args.json, lambda d: print(f"已新建旅游地点：{d['place']} [{d['status']}] [id={d['id']}]"))
+
+
+def cmd_travel_update(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/travel-records").get("items", [])
+    target = resolve_travel_target(items, args.target)
+    body = build_travel_payload(args, for_create=False, version=target["version"])
+    if len(body) == 1:
+        raise CLIError("请至少提供一个要修改的字段。")
+    updated = client.request("PATCH", f"/api/travel-records/{urllib.parse.quote(target['id'])}", body)
+    output(updated, args.json, lambda d: print(f"已更新旅游地点：{d['place']} [id={d['id']}]"))
+
+
+def cmd_travel_rm(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/travel-records").get("items", [])
+    target = resolve_travel_target(items, args.target)
+    res = client.request("POST", f"/api/travel-records/{urllib.parse.quote(target['id'])}/delete", {"version": target["version"]})
+    output(res, args.json, lambda d: print(f"已删除旅游地点：{target['place']} [id={target['id']}]"))
+
+
+# ---- Education (教育规划) ---- #
+
+
+def cmd_edu_path_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/learning-paths").get("items", [])
+    if args.child:
+        cid = normalize_child_id(args.child)
+        items = [p for p in items if p.get("childId") == cid]
+    if args.subject:
+        sid = normalize_subject_id(args.subject)
+        items = [p for p in items if p.get("subjectId") == sid]
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("尚无学习路线记录。")
+            return
+        for p in rows:
+            c_name = CHILD_LABELS.get(p["childId"], p["childId"])
+            s_name = SUBJECT_LABELS.get(p["subjectId"], p["subjectId"])
+            preview = str(p.get("content") or "").splitlines()[0][:50] if p.get("content") else ""
+            print(f"- {c_name} · {s_name} (v{p['version']}): {preview}")
+
+    output(items, args.json, fmt)
+
+
+def cmd_edu_path_set(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    cid = normalize_child_id(args.child)
+    sid = normalize_subject_id(args.subject)
+    content = read_text_arg(args.content, args.content_file)
+    if not content or not content.strip():
+        raise CLIError("请通过 --content 或 --content-file 提供学习路线内容。")
+    existing_items = client.request("GET", "/api/learning-paths").get("items", [])
+    existing = next((p for p in existing_items if p.get("childId") == cid and p.get("subjectId") == sid), None)
+    ver = existing["version"] if existing else 0
+    saved = client.request("PUT", f"/api/learning-paths/{cid}/{sid}", {"content": content.strip(), "version": ver})
+    output(saved, args.json, lambda d: print(f"已保存学习路线：{CHILD_LABELS[cid]} · {SUBJECT_LABELS[sid]} (v{d['version']})"))
+
+
+def cmd_edu_task_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/learning-tasks").get("items", [])
+    if args.child:
+        cid = normalize_child_id(args.child)
+        items = [t for t in items if t.get("childId") == cid]
+    if args.subject:
+        sid = normalize_subject_id(args.subject)
+        items = [t for t in items if t.get("subjectId") == sid]
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("没有匹配的学习任务。")
+            return
+        for t in rows:
+            c_name = CHILD_LABELS.get(t["childId"], t["childId"])
+            s_name = SUBJECT_LABELS.get(t["subjectId"], t["subjectId"])
+            rep = f"每周{t.get('weekdays')}" if t.get("repeatMode") == "weekly" else f"单次 {t.get('date')}"
+            print(f"- [{c_name}·{s_name}] {t['title']} ({t.get('duration')}分钟 · {rep})  [id={t['id']}]")
+
+    output(items, args.json, fmt)
+
+
+def parse_weekdays(raw: str) -> list[int]:
+    if not raw.strip():
+        return []
+    days: list[int] = []
+    for part in raw.split(","):
+        p = part.strip()
+        if not p.isdigit() or not (0 <= int(p) <= 6):
+            raise CLIError(f"无效星期值 '{p}'（应为 0-6，0=周日，1-6=周一至周六）。")
+        days.append(int(p))
+    return sorted(set(days))
+
+
+def cmd_edu_task_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    cid = normalize_child_id(args.child)
+    sid = normalize_subject_id(args.subject)
+    weekdays = parse_weekdays(args.weekdays) if args.repeat == "weekly" else []
+    if args.repeat == "weekly" and not weekdays:
+        raise CLIError("weekly 重复任务必须指定 --weekdays（例如 1,3,5）。")
+    body = {
+        "title": args.title.strip(),
+        "childId": cid,
+        "subjectId": sid,
+        "date": args.date or beijing_today(),
+        "duration": args.duration,
+        "notes": args.notes.strip(),
+        "repeatMode": args.repeat,
+        "weekdays": weekdays,
+    }
+    created = client.request("POST", "/api/learning-tasks", body)
+    output(created, args.json, lambda d: print(f"已创建学习任务：{d['title']} ({CHILD_LABELS[cid]}·{SUBJECT_LABELS[sid]}) [id={d['id']}]"))
+
+
+def cmd_edu_task_rm(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/learning-tasks").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "学习任务")
+    client.request("POST", f"/api/learning-tasks/{urllib.parse.quote(target['id'])}/delete", {"version": target["version"]})
+    output({"deleted": True, "id": target["id"], "title": target["title"]}, args.json, lambda d: print(f"已删除学习任务：{d['title']} [id={d['id']}]"))
+
+
+def cmd_edu_schedule(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    day = args.date or beijing_today()
+    data = client.request("GET", f"/api/learning-completions/schedule/{day}")
+    items = data.get("items", [])
+    if args.child:
+        cid = normalize_child_id(args.child)
+        items = [i for i in items if i.get("childId") == cid]
+        data["items"] = items
+
+    def fmt(d: dict[str, Any]) -> None:
+        rows = d.get("items") or []
+        print(f"学习安排 ({d.get('date')})：共 {len(rows)} 项")
+        for item in rows:
+            mark = "✓" if item.get("completed") else "○"
+            c_name = CHILD_LABELS.get(item["childId"], item["childId"])
+            s_name = SUBJECT_LABELS.get(item["subjectId"], item["subjectId"])
+            print(f"  {mark} [{c_name}·{s_name}] {item['title']} ({item.get('duration')}分钟) [id={item['id']}]")
+
+    output(data, args.json, fmt)
+
+
+def cmd_edu_complete(args: argparse.Namespace, undo: bool = False) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/learning-tasks").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "学习任务")
+    day = args.date or beijing_today()
+    path = f"/api/learning-completions/{urllib.parse.quote(target['id'])}/{day}"
+    if undo:
+        client.request("DELETE", path)
+        output({"completed": False, "taskId": target["id"], "date": day}, args.json, lambda d: print(f"已取消完成：{target['title']} ({day})"))
+    else:
+        res = client.request("PUT", path, {})
+        output(res, args.json, lambda d: print(f"已完成学习任务：{target['title']} ({day})"))
+
+
+# ---- Agent Catalog: Skills ---- #
+
+
+def cmd_skill_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/skills").get("items", [])
+    cols = {c["id"]: c["title"] for c in client.request("GET", "/api/skill-collections").get("items", [])}
+    if args.category:
+        items = [s for s in items if s.get("category") == args.category]
+    if args.collection:
+        cid = resolve_skill_collection_id(client, args.collection)
+        items = [s for s in items if s.get("collectionId") == cid]
+    if args.query:
+        q = args.query.lower()
+        items = [s for s in items if q in f"{s.get('title', '')} {s.get('category', '')} {s.get('description', '')} {s.get('source', '')}".lower()]
+    for s in items:
+        s["collectionTitle"] = cols.get(s.get("collectionId") or "", "")
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("没有匹配的 Skill。")
+            return
+        for s in rows:
+            col = f" [{s['collectionTitle']}]" if s.get("collectionTitle") else ""
+            src = f" ({s['source']})" if s.get("source") else ""
+            print(f"- {s['title']}{col} <{s.get('category') or '未分类'}>{src} — {s.get('description') or '无简介'}  [id={s['id']}]")
+
+    output(items, args.json, fmt)
+
+
+def build_skill_payload(client: WorkstationClient, args: argparse.Namespace, for_create: bool, version: int | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if version is not None:
+        body["version"] = version
+    if for_create or getattr(args, "title", None) is not None:
+        body["title"] = (args.title or "").strip()
+    if args.category is not None:
+        body["category"] = args.category.strip()
+    elif for_create:
+        body["category"] = "效率"
+    if args.desc is not None:
+        body["description"] = args.desc.strip()
+    elif for_create:
+        body["description"] = ""
+    if args.source is not None:
+        body["source"] = args.source.strip()
+    elif for_create:
+        body["source"] = ""
+    content = read_text_arg(args.content, args.content_file)
+    if content is not None:
+        body["content"] = content
+    elif for_create:
+        body["content"] = ""
+    if args.collection is not None:
+        body["collectionId"] = (
+            None
+            if args.collection == ""
+            else resolve_skill_collection_id(client, args.collection, args.create_collection)
+        )
+    return body
+
+
+def cmd_skill_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    created = client.request("POST", "/api/skills", build_skill_payload(client, args, for_create=True))
+    output(created, args.json, lambda d: print(f"已添加 Skill：{d['title']} [id={d['id']}]"))
+
+
+def cmd_skill_upsert(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/skills").get("items", [])
+    existing = next((s for s in items if str(s.get("title", "")).strip().lower() == args.title.strip().lower()), None)
+    if existing:
+        body = build_skill_payload(client, args, for_create=False, version=existing["version"])
+        updated = client.request("PATCH", f"/api/skills/{urllib.parse.quote(existing['id'])}", body)
+        updated["_action"] = "updated"
+        output(updated, args.json, lambda d: print(f"已更新已有 Skill：{d['title']} [id={d['id']}]"))
+    else:
+        created = client.request("POST", "/api/skills", build_skill_payload(client, args, for_create=True))
+        created["_action"] = "created"
+        output(created, args.json, lambda d: print(f"已新建 Skill：{d['title']} [id={d['id']}]"))
+
+
+def cmd_skill_update(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/skills").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "Skill")
+    body = build_skill_payload(client, args, for_create=False, version=target["version"])
+    if len(body) == 1:
+        raise CLIError("请至少提供一个要修改的字段。")
+    updated = client.request("PATCH", f"/api/skills/{urllib.parse.quote(target['id'])}", body)
+    output(updated, args.json, lambda d: print(f"已更新 Skill：{d['title']} [id={d['id']}]"))
+
+
+def cmd_skill_rm(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/skills").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "Skill")
+    client.request("POST", f"/api/skills/{urllib.parse.quote(target['id'])}/delete", {"version": target["version"]})
+    output({"deleted": True, "id": target["id"], "title": target["title"]}, args.json, lambda d: print(f"已删除 Skill：{d['title']} [id={d['id']}]"))
+
+
+def cmd_skill_col_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/skill-collections").get("items", [])
+    output(
+        items,
+        args.json,
+        lambda rows: print("\n".join(f"- {c['title']} ({c.get('description') or '无说明'}) [id={c['id']}]" for c in rows) or "尚无 Skill 集合。"),
+    )
+
+
+def cmd_skill_col_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    created = client.request("POST", "/api/skill-collections", {"title": args.title.strip(), "description": args.desc.strip(), "source": args.source.strip()})
+    output(created, args.json, lambda d: print(f"已创建 Skill 集合：{d['title']} [id={d['id']}]"))
+
+
+# ---- Agent Catalog: MCP Records ---- #
+
+
+def cmd_mcp_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/mcp-records").get("items", [])
+    if args.category:
+        items = [m for m in items if m.get("category") == args.category]
+    if args.query:
+        q = args.query.lower()
+        items = [m for m in items if q in f"{m.get('title', '')} {m.get('category', '')} {m.get('description', '')} {m.get('source', '')}".lower()]
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("没有匹配的 MCP 记录。")
+            return
+        for m in rows:
+            url = f" -> {m['url']}" if m.get("url") else ""
+            print(f"- {m['title']} <{m.get('category') or '未分类'}>{url} — {m.get('description') or '无说明'}  [id={m['id']}]")
+
+    output(items, args.json, fmt)
+
+
+def build_mcp_payload(args: argparse.Namespace, for_create: bool, version: int | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if version is not None:
+        body["version"] = version
+    if for_create or getattr(args, "title", None) is not None:
+        body["title"] = (args.title or "").strip()
+    if args.category is not None:
+        body["category"] = args.category.strip()
+    elif for_create:
+        body["category"] = "MCP"
+    if args.desc is not None:
+        body["description"] = args.desc.strip()
+    elif for_create:
+        body["description"] = ""
+    if args.source is not None:
+        body["source"] = args.source.strip()
+    elif for_create:
+        body["source"] = ""
+    if args.mcp_url is not None:
+        body["url"] = args.mcp_url.strip()
+    elif for_create:
+        body["url"] = ""
+    cfg = read_text_arg(args.config_json, args.config_file)
+    if cfg is not None:
+        body["content"] = cfg.strip()
+    elif for_create:
+        body["content"] = ""
+    return body
+
+
+def cmd_mcp_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    created = client.request("POST", "/api/mcp-records", build_mcp_payload(args, for_create=True))
+    output(created, args.json, lambda d: print(f"已添加 MCP 记录：{d['title']} [id={d['id']}]"))
+
+
+def cmd_mcp_upsert(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/mcp-records").get("items", [])
+    existing = next((m for m in items if str(m.get("title", "")).strip().lower() == args.title.strip().lower()), None)
+    if existing:
+        body = build_mcp_payload(args, for_create=False, version=existing["version"])
+        updated = client.request("PATCH", f"/api/mcp-records/{urllib.parse.quote(existing['id'])}", body)
+        updated["_action"] = "updated"
+        output(updated, args.json, lambda d: print(f"已更新已有 MCP 记录：{d['title']} [id={d['id']}]"))
+    else:
+        created = client.request("POST", "/api/mcp-records", build_mcp_payload(args, for_create=True))
+        created["_action"] = "created"
+        output(created, args.json, lambda d: print(f"已新建 MCP 记录：{d['title']} [id={d['id']}]"))
+
+
+def cmd_mcp_update(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/mcp-records").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "MCP 记录")
+    body = build_mcp_payload(args, for_create=False, version=target["version"])
+    if len(body) == 1:
+        raise CLIError("请至少提供一个要修改的字段。")
+    updated = client.request("PATCH", f"/api/mcp-records/{urllib.parse.quote(target['id'])}", body)
+    output(updated, args.json, lambda d: print(f"已更新 MCP 记录：{d['title']} [id={d['id']}]"))
+
+
+def cmd_mcp_rm(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/mcp-records").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "MCP 记录")
+    client.request("POST", f"/api/mcp-records/{urllib.parse.quote(target['id'])}/delete", {"version": target["version"]})
+    output({"deleted": True, "id": target["id"], "title": target["title"]}, args.json, lambda d: print(f"已删除 MCP 记录：{d['title']} [id={d['id']}]"))
+
+
+# ---- Agent Catalog: Workflows ---- #
+
+
+def cmd_workflow_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/workflows").get("items", [])
+    if args.category:
+        items = [w for w in items if w.get("category") == args.category]
+    if args.query:
+        q = args.query.lower()
+        items = [w for w in items if q in f"{w.get('title', '')} {w.get('category', '')} {w.get('description', '')}".lower()]
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("没有匹配的工作流。")
+            return
+        for w in rows:
+            n = len(w.get("nodes") or [])
+            print(f"- {w['title']} <{w.get('category') or '未分类'}> ({n} 节点) — {w.get('description') or '无说明'}  [id={w['id']}]")
+
+    output(items, args.json, fmt)
+
+
+def build_workflow_payload(args: argparse.Namespace, for_create: bool, version: int | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if version is not None:
+        body["version"] = version
+    if for_create or getattr(args, "title", None) is not None:
+        body["title"] = (args.title or "").strip()
+    if args.category is not None:
+        body["category"] = args.category.strip()
+    elif for_create:
+        body["category"] = "日常"
+    if args.desc is not None:
+        body["description"] = args.desc.strip()
+    elif for_create:
+        body["description"] = ""
+    if args.source is not None:
+        body["source"] = args.source.strip()
+    elif for_create:
+        body["source"] = ""
+    if args.workflow_url is not None:
+        body["url"] = args.workflow_url.strip()
+    elif for_create:
+        body["url"] = ""
+    content = read_text_arg(args.content, args.content_file)
+    if content is not None:
+        body["content"] = content
+    elif for_create:
+        body["content"] = ""
+    nodes_raw = read_text_arg(args.nodes_json, args.nodes_file)
+    if nodes_raw is not None:
+        try:
+            nodes = json.loads(nodes_raw)
+        except Exception as exc:
+            raise CLIError(f"nodes JSON 无效：{exc}") from exc
+        if not isinstance(nodes, list):
+            raise CLIError("nodes 必须是 JSON 数组。")
+        body["nodes"] = nodes
+    elif for_create:
+        body["nodes"] = []
+    return body
+
+
+def cmd_workflow_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    created = client.request("POST", "/api/workflows", build_workflow_payload(args, for_create=True))
+    output(created, args.json, lambda d: print(f"已创建工作流：{d['title']} [id={d['id']}]"))
+
+
+def cmd_workflow_upsert(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/workflows").get("items", [])
+    existing = next((w for w in items if str(w.get("title", "")).strip().lower() == args.title.strip().lower()), None)
+    if existing:
+        body = build_workflow_payload(args, for_create=False, version=existing["version"])
+        updated = client.request("PATCH", f"/api/workflows/{urllib.parse.quote(existing['id'])}", body)
+        updated["_action"] = "updated"
+        output(updated, args.json, lambda d: print(f"已更新已有工作流：{d['title']} [id={d['id']}]"))
+    else:
+        created = client.request("POST", "/api/workflows", build_workflow_payload(args, for_create=True))
+        created["_action"] = "created"
+        output(created, args.json, lambda d: print(f"已新建工作流：{d['title']} [id={d['id']}]"))
+
+
+def cmd_workflow_update(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/workflows").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "工作流")
+    body = build_workflow_payload(args, for_create=False, version=target["version"])
+    if len(body) == 1:
+        raise CLIError("请至少提供一个要修改的字段。")
+    updated = client.request("PATCH", f"/api/workflows/{urllib.parse.quote(target['id'])}", body)
+    output(updated, args.json, lambda d: print(f"已更新工作流：{d['title']} [id={d['id']}]"))
+
+
+def cmd_workflow_rm(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/workflows").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "工作流")
+    client.request("POST", f"/api/workflows/{urllib.parse.quote(target['id'])}/delete", {"version": target["version"]})
+    output({"deleted": True, "id": target["id"], "title": target["title"]}, args.json, lambda d: print(f"已删除工作流：{d['title']} [id={d['id']}]"))
+
+
 # -------------------------- Argument Parser -------------------------- #
 
 
@@ -1034,6 +1745,222 @@ def build_parser() -> argparse.ArgumentParser:
     tk_res = task_sub.add_parser("restore", help="恢复已归档任务或想法")
     tk_res.add_argument("target", help="任务标题或 ID")
     tk_res.set_defaults(func=lambda a: cmd_task_archive(a, restore=True))
+
+    # food
+    p_food = sub.add_parser("food", help="查询与管理饮食集合")
+    food_sub = p_food.add_subparsers(dest="food_cmd", required=True)
+    f_ls = food_sub.add_parser("ls", help="列出饮食条目")
+    f_ls.add_argument("-q", "--query", default="")
+    f_ls.add_argument("--archived", action="store_true")
+    f_ls.set_defaults(func=cmd_food_ls)
+    for cname, handler, desc in [("add", cmd_food_add, "新增饮食条目"), ("upsert", cmd_food_upsert, "按名称更新或新建饮食条目")]:
+        fp = food_sub.add_parser(cname, help=desc)
+        fp.add_argument("title", help="食物名称")
+        fp.add_argument("--method", help="烹调方法（支持换行分步）")
+        fp.add_argument("--method-file", help="从文件读取烹调方法")
+        fp.set_defaults(func=handler)
+    f_up = food_sub.add_parser("update", help="修改饮食条目")
+    f_up.add_argument("target", help="食物名称或 ID")
+    f_up.add_argument("--title")
+    f_up.add_argument("--method")
+    f_up.add_argument("--method-file")
+    f_up.set_defaults(func=cmd_food_update)
+    f_arc = food_sub.add_parser("archive", help="归档饮食条目")
+    f_arc.add_argument("target")
+    f_arc.set_defaults(func=lambda a: cmd_food_archive(a, restore=False))
+    f_res = food_sub.add_parser("restore", help="恢复已归档饮食条目")
+    f_res.add_argument("target")
+    f_res.set_defaults(func=lambda a: cmd_food_archive(a, restore=True))
+
+    # travel
+    p_trv = sub.add_parser("travel", help="查询与管理旅游记录")
+    trv_sub = p_trv.add_subparsers(dest="travel_cmd", required=True)
+    tr_ls = trv_sub.add_parser("ls", help="列出旅游记录")
+    tr_ls.add_argument("--status", choices=["all", "visited", "wish"], default="all")
+    tr_ls.add_argument("-q", "--query", default="")
+    tr_ls.set_defaults(func=cmd_travel_ls)
+    tr_rec = trv_sub.add_parser("recommend", help="查看当月/下月时令出行推荐")
+    tr_rec.set_defaults(func=cmd_travel_recommend)
+    for cname, handler, desc in [("add", cmd_travel_add, "新增旅游记录"), ("upsert", cmd_travel_upsert, "按地点更新或新建旅游记录")]:
+        tp = trv_sub.add_parser(cname, help=desc)
+        tp.add_argument("place", help="地点名称")
+        tp.add_argument("--status", choices=["wish", "visited"])
+        tp.add_argument("--start-month", type=int)
+        tp.add_argument("--end-month", type=int)
+        tp.add_argument("--highlights")
+        tp.add_argument("--plan")
+        tp.set_defaults(func=handler)
+    tr_up = trv_sub.add_parser("update", help="更新旅游记录")
+    tr_up.add_argument("target", help="地点名称或 ID")
+    tr_up.add_argument("--place")
+    tr_up.add_argument("--status", choices=["wish", "visited"])
+    tr_up.add_argument("--start-month", type=int)
+    tr_up.add_argument("--end-month", type=int)
+    tr_up.add_argument("--clear-months", action="store_true")
+    tr_up.add_argument("--highlights")
+    tr_up.add_argument("--plan")
+    tr_up.set_defaults(func=cmd_travel_update)
+    tr_rm = trv_sub.add_parser("rm", help="删除旅游记录")
+    tr_rm.add_argument("target")
+    tr_rm.set_defaults(func=cmd_travel_rm)
+
+    # edu
+    p_edu = sub.add_parser("edu", help="查询与管理教育规划（学习路线、任务与打卡）")
+    edu_sub = p_edu.add_subparsers(dest="edu_cmd", required=True)
+    ep = edu_sub.add_parser("path", help="管理学科学习路线")
+    ep_sub = ep.add_subparsers(dest="ep_cmd", required=True)
+    ep_ls = ep_sub.add_parser("ls", help="列出学习路线")
+    ep_ls.add_argument("--child", default="")
+    ep_ls.add_argument("--subject", default="")
+    ep_ls.set_defaults(func=cmd_edu_path_ls)
+    ep_set = ep_sub.add_parser("set", help="设置/更新指定孩子和学科的学习路线")
+    ep_set.add_argument("child", help="older(大宝) 或 younger(二宝)")
+    ep_set.add_argument("subject", help="学科名或英文 ID，如 数学/math")
+    ep_set.add_argument("--content")
+    ep_set.add_argument("--content-file")
+    ep_set.set_defaults(func=cmd_edu_path_set)
+
+    et = edu_sub.add_parser("task", help="管理学习任务")
+    et_sub = et.add_subparsers(dest="et_cmd", required=True)
+    et_ls = et_sub.add_parser("ls", help="列出学习任务")
+    et_ls.add_argument("--child", default="")
+    et_ls.add_argument("--subject", default="")
+    et_ls.set_defaults(func=cmd_edu_task_ls)
+    et_add = et_sub.add_parser("add", help="新建学习任务")
+    et_add.add_argument("title", help="任务标题")
+    et_add.add_argument("--child", required=True, help="older(大宝) 或 younger(二宝)")
+    et_add.add_argument("--subject", required=True, help="学科名或 ID")
+    et_add.add_argument("--date", default="", help="日期 YYYY-MM-DD（默认北京今天）")
+    et_add.add_argument("--duration", type=int, default=20, help="时长（分钟，默认 20）")
+    et_add.add_argument("--repeat", choices=["once", "weekly"], default="once")
+    et_add.add_argument("--weekdays", default="", help="weekly 重复星期，如 1,3,5")
+    et_add.add_argument("--notes", default="")
+    et_add.set_defaults(func=cmd_edu_task_add)
+    et_rm = et_sub.add_parser("rm", help="删除学习任务")
+    et_rm.add_argument("target")
+    et_rm.set_defaults(func=cmd_edu_task_rm)
+
+    es = edu_sub.add_parser("schedule", help="查看指定日期的学习安排与完成情况")
+    es.add_argument("--date", default="", help="YYYY-MM-DD（默认北京今天）")
+    es.add_argument("--child", default="")
+    es.set_defaults(func=cmd_edu_schedule)
+    ed = edu_sub.add_parser("done", help="标记某日学习任务已完成")
+    ed.add_argument("target", help="任务标题或 ID")
+    ed.add_argument("--date", default="")
+    ed.set_defaults(func=lambda a: cmd_edu_complete(a, undo=False))
+    eu = edu_sub.add_parser("undo", help="取消某日学习任务完成标记")
+    eu.add_argument("target", help="任务标题或 ID")
+    eu.add_argument("--date", default="")
+    eu.set_defaults(func=lambda a: cmd_edu_complete(a, undo=True))
+
+    # skill
+    p_sk = sub.add_parser("skill", help="查询与管理 Agent Skill 目录及集合")
+    sk_sub = p_sk.add_subparsers(dest="sk_cmd", required=True)
+    sk_ls = sk_sub.add_parser("ls", help="列出 Skill")
+    sk_ls.add_argument("--category", default="")
+    sk_ls.add_argument("--collection", default="")
+    sk_ls.add_argument("-q", "--query", default="")
+    sk_ls.set_defaults(func=cmd_skill_ls)
+    for cname, handler, desc in [("add", cmd_skill_add, "新增 Skill"), ("upsert", cmd_skill_upsert, "按名称更新或新建 Skill")]:
+        sp = sk_sub.add_parser(cname, help=desc)
+        sp.add_argument("title", help="Skill 名称")
+        sp.add_argument("--category")
+        sp.add_argument("--desc")
+        sp.add_argument("--source")
+        sp.add_argument("--content")
+        sp.add_argument("--content-file", help="从本地文件（如 SKILL.md）读取正文")
+        sp.add_argument("--collection", help="所属 Skill 集合名称或 ID")
+        sp.add_argument("--create-collection", action="store_true")
+        sp.set_defaults(func=handler)
+    sk_up = sk_sub.add_parser("update", help="更新 Skill")
+    sk_up.add_argument("target", help="Skill 名称或 ID")
+    sk_up.add_argument("--title")
+    sk_up.add_argument("--category")
+    sk_up.add_argument("--desc")
+    sk_up.add_argument("--source")
+    sk_up.add_argument("--content")
+    sk_up.add_argument("--content-file")
+    sk_up.add_argument("--collection")
+    sk_up.add_argument("--create-collection", action="store_true")
+    sk_up.set_defaults(func=cmd_skill_update)
+    sk_rm = sk_sub.add_parser("rm", help="删除 Skill")
+    sk_rm.add_argument("target")
+    sk_rm.set_defaults(func=cmd_skill_rm)
+    sk_col = sk_sub.add_parser("collection", help="管理 Skill 集合")
+    skc_sub = sk_col.add_subparsers(dest="skc_cmd", required=True)
+    skc_ls = skc_sub.add_parser("ls", help="列出 Skill 集合")
+    skc_ls.set_defaults(func=cmd_skill_col_ls)
+    skc_add = skc_sub.add_parser("add", help="创建 Skill 集合")
+    skc_add.add_argument("title")
+    skc_add.add_argument("--desc", default="")
+    skc_add.add_argument("--source", default="")
+    skc_add.set_defaults(func=cmd_skill_col_add)
+
+    # mcp
+    p_mcp = sub.add_parser("mcp", help="查询与管理 Agent MCP 清单")
+    mcp_sub = p_mcp.add_subparsers(dest="mcp_cmd", required=True)
+    mc_ls = mcp_sub.add_parser("ls", help="列出 MCP 记录")
+    mc_ls.add_argument("--category", default="")
+    mc_ls.add_argument("-q", "--query", default="")
+    mc_ls.set_defaults(func=cmd_mcp_ls)
+    for cname, handler, desc in [("add", cmd_mcp_add, "新增 MCP 记录"), ("upsert", cmd_mcp_upsert, "按名称更新或新建 MCP 记录")]:
+        mp = mcp_sub.add_parser(cname, help=desc)
+        mp.add_argument("title", help="MCP 名称")
+        mp.add_argument("--category")
+        mp.add_argument("--desc")
+        mp.add_argument("--source")
+        mp.add_argument("--mcp-url", "--link", dest="mcp_url")
+        mp.add_argument("--config-json", help="连接配置示例（JSON 字符串）")
+        mp.add_argument("--config-file", help="从 JSON 文件读取连接配置示例")
+        mp.set_defaults(func=handler)
+    mc_up = mcp_sub.add_parser("update", help="更新 MCP 记录")
+    mc_up.add_argument("target")
+    mc_up.add_argument("--title")
+    mc_up.add_argument("--category")
+    mc_up.add_argument("--desc")
+    mc_up.add_argument("--source")
+    mc_up.add_argument("--mcp-url", "--link", dest="mcp_url")
+    mc_up.add_argument("--config-json")
+    mc_up.add_argument("--config-file")
+    mc_up.set_defaults(func=cmd_mcp_update)
+    mc_rm = mcp_sub.add_parser("rm", help="删除 MCP 记录")
+    mc_rm.add_argument("target")
+    mc_rm.set_defaults(func=cmd_mcp_rm)
+
+    # workflow
+    p_wf = sub.add_parser("workflow", help="查询与管理 Agent 工作流目录")
+    wf_sub = p_wf.add_subparsers(dest="wf_cmd", required=True)
+    wf_ls = wf_sub.add_parser("ls", help="列出工作流")
+    wf_ls.add_argument("--category", default="")
+    wf_ls.add_argument("-q", "--query", default="")
+    wf_ls.set_defaults(func=cmd_workflow_ls)
+    for cname, handler, desc in [("add", cmd_workflow_add, "新增工作流"), ("upsert", cmd_workflow_upsert, "按名称更新或新建工作流")]:
+        wp = wf_sub.add_parser(cname, help=desc)
+        wp.add_argument("title", help="工作流名称")
+        wp.add_argument("--category")
+        wp.add_argument("--desc")
+        wp.add_argument("--source")
+        wp.add_argument("--workflow-url", "--link", dest="workflow_url")
+        wp.add_argument("--content")
+        wp.add_argument("--content-file")
+        wp.add_argument("--nodes-json", help="流程节点 JSON 数组（新节点不传 id）")
+        wp.add_argument("--nodes-file", help="从文件读取流程节点 JSON 数组")
+        wp.set_defaults(func=handler)
+    wf_up = wf_sub.add_parser("update", help="更新工作流")
+    wf_up.add_argument("target")
+    wf_up.add_argument("--title")
+    wf_up.add_argument("--category")
+    wf_up.add_argument("--desc")
+    wf_up.add_argument("--source")
+    wf_up.add_argument("--workflow-url", "--link", dest="workflow_url")
+    wf_up.add_argument("--content")
+    wf_up.add_argument("--content-file")
+    wf_up.add_argument("--nodes-json")
+    wf_up.add_argument("--nodes-file")
+    wf_up.set_defaults(func=cmd_workflow_update)
+    wf_rm = wf_sub.add_parser("rm", help="删除工作流")
+    wf_rm.add_argument("target")
+    wf_rm.set_defaults(func=cmd_workflow_rm)
 
     return parser
 

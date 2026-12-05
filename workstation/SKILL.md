@@ -1,6 +1,6 @@
 ---
 name: workstation
-description: 读写个人工作台（Workstation）的机器台账、自部署服务库、工具库、个人待办任务与想法速记。当用户要求把刚部署的服务、机器、开源软件/工具、待办事项或临时想法登记/更新/查询到“工作台 / Workstation / 服务库 / 工具库 / 机器管理 / 想法栏”时使用。
+description: 读写个人工作台（Workstation）的机器台账、自部署服务库、工具库、个人待办任务与想法速记、饮食集合、旅游记录、教育规划以及 Agent Skill/MCP/工作流目录。当用户要求把刚部署的服务、机器、开源软件/工具、待办事项、想法、菜谱/食物做法、旅游想去/去过的地点、孩子学习计划或 Skill/MCP/工作流登记、更新、查询到“工作台 / Workstation”时使用。
 ---
 
 # Workstation CLI Skill
@@ -28,7 +28,7 @@ workstation config set --url http://192.168.2.234:11201 --api-key ws_pat_xxx
 workstation config check
 ```
 
-若 `config check` 提示未配置或 `401/403`，告知用户在工作台网页端「系统设置 → Agent 访问密钥」生成包含对应权限范围（`resources:read/write`、`tasks:read/write`）的密钥后配置，不要索取用户的登录密码。
+若 `config check` 提示未配置或 `401/403`，告知用户在工作台网页端「系统设置 → Agent 访问密钥」生成包含对应权限范围（`resources:read/write`、`tasks:read/write`、`life:read/write`、`agent:read/write`）的密钥后配置，不要索取用户的登录密码。
 
 ## 常用操作速查
 
@@ -108,6 +108,59 @@ workstation task ls
 workstation task add "核对月度数据库备份恢复" --priority 高 --due 2026-12-15
 workstation task done "核对月度数据库备份恢复"
 workstation task archive "核对月度数据库备份恢复"
+```
+
+### 5. 饮食集合（需 `life:read/write`）
+
+```bash
+workstation food ls
+workstation food upsert "番茄炒蛋" --method $'1. 鸡蛋加少许盐打散\n2. 番茄去皮切块翻炒出汁\n3. 合并快炒出锅'
+workstation food archive "番茄炒蛋"
+workstation food restore "番茄炒蛋"
+```
+
+### 6. 旅游记录（需 `life:read/write`）
+
+```bash
+workstation travel ls --status wish
+workstation travel recommend
+workstation travel upsert "大理" --status wish --start-month 3 --end-month 5 --highlights "洱海骑行、喜洲古镇" --plan "住双廊两天"
+workstation travel update "大理" --status visited
+workstation travel rm "大理"
+```
+
+### 7. 教育规划（需 `life:read/write`）
+
+孩子支持 `older`（大宝）/ `younger`（二宝），学科支持中文名或英文 ID（如 `语文`/`chinese`、`数学`/`math`、`英语`/`english` 等）：
+
+```bash
+# 学习路线
+workstation edu path ls --child 大宝
+workstation edu path set 大宝 数学 --content "五年级计算与应用题强化路线"
+
+# 每日学习任务与打卡
+workstation edu schedule
+workstation edu task add "口算每日一页" --child 大宝 --subject 数学 --duration 15 --repeat weekly --weekdays 1,2,3,4,5
+workstation edu done "口算每日一页"
+workstation edu undo "口算每日一页"
+workstation edu task rm "口算每日一页"
+```
+
+### 8. Agent 目录：Skill / MCP / 工作流（需 `agent:read/write`）
+
+```bash
+# Skill 与 Skill 集合（支持 --content-file 直接导入 SKILL.md）
+workstation skill ls
+workstation skill upsert "workstation" --category 效率 --desc "操作个人工作台" --source "my-skills/workstation" --content-file ~/project/davis/my-skills/workstation/SKILL.md --collection "工程工具" --create-collection
+workstation skill collection ls
+
+# MCP 清单
+workstation mcp ls
+workstation mcp upsert "Filesystem MCP" --category 本地 --desc "本地目录读写" --source official --mcp-url https://modelcontextprotocol.io --config-json '{"command":"npx"}'
+
+# 工作流（新节点 JSON 不传 id，由服务端生成）
+workstation workflow ls
+workstation workflow upsert "234 发版流程" --category 运维 --desc "门禁、打包与部署" --nodes-json '[{"title":"本地门禁","command":"scripts/check.sh --full","description":"跑完整验证"}]'
 ```
 
 ## 执行准则
