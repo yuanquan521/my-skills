@@ -1,0 +1,1069 @@
+#!/usr/bin/env python3
+"""workstation — Zero-dependency CLI for the personal Workstation system.
+
+Configuration lookup order (highest priority first):
+1. CLI flags (--url, --api-key, --config)
+2. Environment variables (WORKSTATION_URL, WORKSTATION_API_KEY, WORKSTATION_CONFIG)
+3. Config file (~/.config/workstation/config.json, mode 0600)
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+BEIJING_TZ = timezone(timedelta(hours=8))
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "workstation" / "config.json"
+DEFAULT_BIN_LINK = Path.home() / ".local" / "bin" / "workstation"
+
+OS_ALIASES = {
+    "mac": "Mac",
+    "macos": "Mac",
+    "osx": "Mac",
+    "win": "Windows",
+    "windows": "Windows",
+    "web": "Web",
+    "browser": "Web",
+    "cross": "跨平台",
+    "all": "跨平台",
+    "multi": "跨平台",
+    "跨平台": "跨平台",
+}
+
+MACHINE_OS_ALIASES = {
+    "linux": "Linux",
+    "mac": "macOS",
+    "macos": "macOS",
+    "win": "Windows",
+    "windows": "Windows",
+}
+
+
+class CLIError(Exception):
+    pass
+
+
+def beijing_today() -> str:
+    return datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
+
+
+def resolve_config_path(explicit: str | None) -> Path:
+    raw = explicit or os.environ.get("WORKSTATION_CONFIG")
+    return Path(raw).expanduser() if raw else DEFAULT_CONFIG_PATH
+
+
+def load_config_file(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise CLIError(f"无法解析配置文件 {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CLIError(f"配置文件格式无效（应为 JSON 对象）: {path}")
+    return {
+        "url": str(data.get("url") or "").strip(),
+        "api_key": str(data.get("api_key") or "").strip(),
+    }
+
+
+def save_config_file(path: Path, url: str, api_key: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    payload = json.dumps({"url": url.rstrip("/"), "api_key": api_key.strip()}, indent=2, ensure_ascii=False) + "\n"
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(payload)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def mask_key(token: str) -> str:
+    if not token:
+        return "(未设置)"
+    if len(token) <= 14:
+        return token[:4] + "…"
+    return f"{token[:12]}…{token[-4:]}"
+
+
+class WorkstationClient:
+    def __init__(self, base_url: str, api_key: str, timeout: float = 20.0) -> None:
+        if not base_url:
+            raise CLIError(
+                "未配置 Workstation 服务地址。请先执行：\n"
+                "  workstation config set --url http://192.168.2.234:11201 --api-key ws_pat_..."
+            )
+        if not api_key:
+            raise CLIError(
+                "未配置 Workstation API Key。请在系统设置「Agent 访问密钥」创建后执行：\n"
+                "  workstation config set --url <地址> --api-key ws_pat_..."
+            )
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key.strip()
+        self.timeout = timeout
+
+    def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        url = self.base_url + path
+        data_bytes = None
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            "User-Agent": "workstation-cli/1.0",
+        }
+        if body is not None:
+            data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                if resp.status == 204 or not raw.strip():
+                    return None
+                return json.loads(raw)
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8", errors="replace")
+            msg = f"HTTP {err.code}"
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and parsed.get("message"):
+                    msg = f"HTTP {err.code}: {parsed['message']}"
+            except Exception:
+                if raw.strip():
+                    msg = f"HTTP {err.code}: {raw.strip()}"
+            raise CLIError(msg) from err
+        except urllib.error.URLError as err:
+            raise CLIError(f"无法连接 {self.base_url}: {err.reason}") from err
+
+
+def build_client(args: argparse.Namespace) -> WorkstationClient:
+    cfg_path = resolve_config_path(getattr(args, "config", None))
+    file_cfg = load_config_file(cfg_path)
+    url = (getattr(args, "url", None) or os.environ.get("WORKSTATION_URL") or file_cfg.get("url") or "").strip()
+    key = (getattr(args, "api_key", None) or os.environ.get("WORKSTATION_API_KEY") or file_cfg.get("api_key") or "").strip()
+    return WorkstationClient(url, key)
+
+
+def output(data: Any, as_json: bool, formatter=None) -> None:
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    if formatter:
+        formatter(data)
+    elif data is not None:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+# -------------------------- Smart ID Resolvers -------------------------- #
+
+
+def resolve_machine_id(client: WorkstationClient, ref: str) -> tuple[str, dict[str, Any]]:
+    ref_clean = ref.strip()
+    machines = client.request("GET", "/api/machines").get("items", [])
+    # 1) Exact ID, title, IP, or secondaryIp
+    for m in machines:
+        if ref_clean in (m.get("id"), m.get("title"), m.get("ip"), m.get("secondaryIp")):
+            return m["id"], m
+    # 2) Substring match on title / IP / secondaryIp (e.g. "234" -> "192.168.2.234")
+    lower = ref_clean.lower()
+    matches = [
+        m
+        for m in machines
+        if lower in f"{m.get('title', '')} {m.get('ip', '')} {m.get('secondaryIp', '')}".lower()
+    ]
+    if len(matches) == 1:
+        return matches[0]["id"], matches[0]
+    if len(matches) > 1:
+        candidates = ", ".join(f"{m['title']}({m.get('ip') or m['id']})" for m in matches)
+        raise CLIError(f"机器标识 '{ref}' 匹配到多台机器（{candidates}），请指定更精确的名称、IP 或 ID。")
+    raise CLIError(f"未找到匹配的机器 '{ref}'。可先运行 `workstation machine ls` 查看。")
+
+
+def resolve_machine_collection_id(client: WorkstationClient, ref: str, create_if_missing: bool = False) -> str:
+    ref_clean = ref.strip()
+    if not ref_clean:
+        return ""
+    cols = client.request("GET", "/api/machine-collections").get("items", [])
+    for c in cols:
+        if ref_clean == c.get("id") or ref_clean.lower() == str(c.get("title", "")).strip().lower():
+            return c["id"]
+    if create_if_missing:
+        created = client.request("POST", "/api/machine-collections", {"title": ref_clean, "description": ""})
+        return created["id"]
+    raise CLIError(f"未找到机器集合 '{ref}'（可加 --create-collection 自动创建）。")
+
+
+def resolve_tool_group_id(client: WorkstationClient, ref: str, create_if_missing: bool = False) -> str:
+    ref_clean = ref.strip()
+    if not ref_clean:
+        return ""
+    cols = client.request("GET", "/api/tool-collections").get("items", [])
+    for c in cols:
+        if ref_clean == c.get("id") or ref_clean.lower() == str(c.get("title", "")).strip().lower():
+            return c["id"]
+    if create_if_missing:
+        created = client.request("POST", "/api/tool-collections", {"title": ref_clean, "description": ""})
+        return created["id"]
+    raise CLIError(f"未找到工具集合 '{ref}'（可加 --create-group 自动创建）。")
+
+
+def resolve_item_by_id_or_title(items: list[dict[str, Any]], ref: str, kind_label: str) -> dict[str, Any]:
+    ref_clean = ref.strip()
+    for item in items:
+        if ref_clean == item.get("id"):
+            return item
+    exact = [item for item in items if str(item.get("title", "")).strip().lower() == ref_clean.lower()]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        ids = ", ".join(i["id"] for i in exact)
+        raise CLIError(f"{kind_label} '{ref}' 存在多个同名项（ID: {ids}），请改用具体 ID。")
+    fuzzy = [item for item in items if ref_clean.lower() in str(item.get("title", "")).lower()]
+    if len(fuzzy) == 1:
+        return fuzzy[0]
+    if len(fuzzy) > 1:
+        candidates = ", ".join(f"{i['title']}({i['id']})" for i in fuzzy)
+        raise CLIError(f"{kind_label} '{ref}' 匹配到多项（{candidates}），请指定精确名称或 ID。")
+    raise CLIError(f"未找到{kind_label} '{ref}'。")
+
+
+def normalize_tool_os(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned in ("跨平台", "Mac", "Windows", "Web"):
+        return cleaned
+    mapped = OS_ALIASES.get(cleaned.lower())
+    if mapped:
+        return mapped
+    raise CLIError(f"不支持的工具平台 '{raw}'，可选值：跨平台 / Mac / Windows / Web。")
+
+
+def normalize_machine_os(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned in ("Linux", "macOS", "Windows"):
+        return cleaned
+    mapped = MACHINE_OS_ALIASES.get(cleaned.lower())
+    if mapped:
+        return mapped
+    return cleaned
+
+
+# -------------------------- Command Handlers -------------------------- #
+
+
+def cmd_config_set(args: argparse.Namespace) -> None:
+    cfg_path = resolve_config_path(args.config)
+    existing = load_config_file(cfg_path)
+    url = (args.set_url or existing.get("url") or "").strip().rstrip("/")
+    key = (args.set_api_key or existing.get("api_key") or "").strip()
+    if not url or not key:
+        raise CLIError("请提供 --url 与 --api-key。")
+    if not key.startswith("ws_pat_"):
+        raise CLIError("API Key 格式无效（应以 ws_pat_ 开头）。")
+    save_config_file(cfg_path, url, key)
+    res = {"configPath": str(cfg_path), "url": url, "apiKey": mask_key(key)}
+    output(res, args.json, lambda d: print(f"已写入配置：{d['configPath']}\n  地址：{d['url']}\n  密钥：{d['apiKey']}"))
+
+
+def cmd_config_show(args: argparse.Namespace) -> None:
+    cfg_path = resolve_config_path(args.config)
+    file_cfg = load_config_file(cfg_path)
+    effective_url = (args.url or os.environ.get("WORKSTATION_URL") or file_cfg.get("url") or "").strip()
+    effective_key = (args.api_key or os.environ.get("WORKSTATION_API_KEY") or file_cfg.get("api_key") or "").strip()
+    res = {
+        "configPath": str(cfg_path),
+        "exists": cfg_path.exists(),
+        "url": effective_url,
+        "apiKeyMasked": mask_key(effective_key),
+        "source": {
+            "url": "flag/env" if (args.url or os.environ.get("WORKSTATION_URL")) else "file",
+            "apiKey": "flag/env" if (args.api_key or os.environ.get("WORKSTATION_API_KEY")) else "file",
+        },
+    }
+    output(
+        res,
+        args.json,
+        lambda d: print(
+            f"配置文件：{d['configPath']} ({'已存在' if d['exists'] else '未创建'})\n"
+            f"生效地址：{d['url'] or '(未设置)'}\n"
+            f"生效密钥：{d['apiKeyMasked']}"
+        ),
+    )
+
+
+def cmd_config_check(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    who = client.request("GET", "/api/agent-api-keys/whoami")
+    who["url"] = client.base_url
+    output(
+        who,
+        args.json,
+        lambda d: print(
+            f"连接正常：{d['url']}\n"
+            f"当前账号：{d['username']} (ID: {d['accountId']})\n"
+            f"密钥名称：{d['keyName']} ({d['tokenPrefix']}…)\n"
+            f"已授权限：{', '.join(d.get('scopes') or [])}"
+        ),
+    )
+
+
+def cmd_install_bin(args: argparse.Namespace) -> None:
+    script_path = Path(__file__).resolve()
+    target = Path(args.dest).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink() or target.exists():
+        target.unlink()
+    target.symlink_to(script_path)
+    res = {"link": str(target), "target": str(script_path)}
+    output(res, args.json, lambda d: print(f"已创建命令软链：{d['link']} -> {d['target']}"))
+
+
+# ---- Machines ---- #
+
+
+def cmd_machine_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/machines").get("items", [])
+    cols = {c["id"]: c["title"] for c in client.request("GET", "/api/machine-collections").get("items", [])}
+    if args.network != "all":
+        items = [m for m in items if m.get("networkType") == args.network]
+    if args.query:
+        q = args.query.lower()
+        items = [
+            m
+            for m in items
+            if q in f"{m.get('title', '')} {m.get('ip', '')} {m.get('secondaryIp', '')} {m.get('os', '')}".lower()
+        ]
+    for m in items:
+        m["collectionTitle"] = cols.get(m.get("collectionId") or "", "")
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("没有匹配的机器。")
+            return
+        for m in rows:
+            ips = " / ".join(x for x in [m.get("ip"), m.get("secondaryIp")] if x) or "IP未登记"
+            net = "公网" if m.get("networkType") == "public" else "内网"
+            col = f" [{m['collectionTitle']}]" if m.get("collectionTitle") else ""
+            exp = f" 到期:{m['expires']}" if m.get("expires") else ""
+            print(f"- {m['title']}{col} ({net} · {m.get('os') or '-'})  {ips}{exp}  [id={m['id']}]")
+
+    output(items, args.json, fmt)
+
+
+def cmd_machine_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    body: dict[str, Any] = {
+        "title": args.title.strip(),
+        "ip": args.ip.strip(),
+        "secondaryIp": args.secondary_ip.strip(),
+        "os": normalize_machine_os(args.os),
+        "networkType": args.network,
+        "expires": args.expires.strip(),
+        "notes": args.notes.strip(),
+    }
+    if args.collection:
+        body["collectionId"] = resolve_machine_collection_id(client, args.collection, args.create_collection)
+    created = client.request("POST", "/api/machines", body)
+    output(created, args.json, lambda d: print(f"已登记机器：{d['title']} ({d.get('ip') or '无IP'}) [id={d['id']}]"))
+
+
+def cmd_machine_update(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    mid, _ = resolve_machine_id(client, args.target)
+    body: dict[str, Any] = {}
+    if args.title is not None:
+        body["title"] = args.title.strip()
+    if args.ip is not None:
+        body["ip"] = args.ip.strip()
+    if args.secondary_ip is not None:
+        body["secondaryIp"] = args.secondary_ip.strip()
+    if args.os is not None:
+        body["os"] = normalize_machine_os(args.os)
+    if args.network is not None:
+        body["networkType"] = args.network
+    if args.expires is not None:
+        body["expires"] = args.expires.strip()
+    if args.notes is not None:
+        body["notes"] = args.notes.strip()
+    if args.collection is not None:
+        body["collectionId"] = (
+            None
+            if args.collection == ""
+            else resolve_machine_collection_id(client, args.collection, args.create_collection)
+        )
+    if not body:
+        raise CLIError("请至少提供一个要修改的字段。")
+    updated = client.request("PATCH", f"/api/machines/{urllib.parse.quote(mid)}", body)
+    output(updated, args.json, lambda d: print(f"已更新机器：{d['title']} [id={d['id']}]"))
+
+
+def cmd_machine_rm(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    mid, m = resolve_machine_id(client, args.target)
+    client.request("DELETE", f"/api/machines/{urllib.parse.quote(mid)}")
+    output({"deleted": True, "id": mid, "title": m["title"]}, args.json, lambda d: print(f"已删除机器：{d['title']} [id={d['id']}]"))
+
+
+# ---- Services ---- #
+
+
+def cmd_service_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    services = client.request("GET", "/api/services").get("items", [])
+    machines = {m["id"]: m for m in client.request("GET", "/api/machines").get("items", [])}
+    if args.machine:
+        mid, _ = resolve_machine_id(client, args.machine)
+        services = [s for s in services if s.get("machineId") == mid]
+    if args.category:
+        services = [s for s in services if s.get("category") == args.category]
+    if args.query:
+        q = args.query.lower()
+        services = [
+            s
+            for s in services
+            if q in f"{s.get('title', '')} {s.get('port', '')} {s.get('url', '')} {s.get('category', '')} {s.get('description', '')}".lower()
+        ]
+    for s in services:
+        m = machines.get(s.get("machineId") or "")
+        s["machineTitle"] = m["title"] if m else ""
+        s["machineIp"] = m.get("ip", "") if m else ""
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("没有匹配的服务。")
+            return
+        for s in rows:
+            port = f":{s['port']}" if s.get("port") else ""
+            cat = f"[{s.get('category') or '其他'}]"
+            loc = f"@{s['machineTitle']}({s['machineIp']})" if s.get("machineTitle") else "@未关联机器"
+            url = f" -> {s['url']}" if s.get("url") else ""
+            desc = f" — {s['description']}" if s.get("description") else ""
+            print(f"- {s['title']}{port} {cat} {loc}{url}{desc}  [id={s['id']}]")
+
+    output(services, args.json, fmt)
+
+
+def build_service_payload(client: WorkstationClient, args: argparse.Namespace, for_create: bool) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if for_create or args.title is not None:
+        body["title"] = (args.title or "").strip()
+    if args.machine is not None:
+        if args.machine == "":
+            body["machineId"] = ""
+        else:
+            mid, _ = resolve_machine_id(client, args.machine)
+            body["machineId"] = mid
+    elif for_create:
+        body["machineId"] = ""
+    if args.category is not None:
+        body["category"] = args.category.strip()
+    elif for_create:
+        body["category"] = "其他"
+    if args.port is not None:
+        body["port"] = str(args.port).strip()
+    elif for_create:
+        body["port"] = ""
+    if args.service_url is not None:
+        body["url"] = args.service_url.strip()
+    elif for_create:
+        body["url"] = ""
+    if args.desc is not None:
+        body["description"] = args.desc.strip()
+    elif for_create:
+        body["description"] = ""
+    return body
+
+
+def cmd_service_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    body = build_service_payload(client, args, for_create=True)
+    created = client.request("POST", "/api/services", body)
+    output(created, args.json, lambda d: print(f"已登记服务：{d['title']} [id={d['id']}]"))
+
+
+def cmd_service_upsert(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    services = client.request("GET", "/api/services").get("items", [])
+    target_mid = None
+    if args.machine:
+        target_mid, _ = resolve_machine_id(client, args.machine)
+
+    title_lower = args.title.strip().lower()
+    existing = None
+    for s in services:
+        same_title = str(s.get("title", "")).strip().lower() == title_lower
+        same_machine = target_mid is None or s.get("machineId") == target_mid
+        if same_title and same_machine:
+            existing = s
+            break
+
+    if existing:
+        body = build_service_payload(client, args, for_create=False)
+        body["title"] = args.title.strip()
+        if target_mid is not None:
+            body["machineId"] = target_mid
+        updated = client.request("PATCH", f"/api/services/{urllib.parse.quote(existing['id'])}", body)
+        updated["_action"] = "updated"
+        output(updated, args.json, lambda d: print(f"已更新已有服务：{d['title']} [id={d['id']}]"))
+    else:
+        body = build_service_payload(client, args, for_create=True)
+        created = client.request("POST", "/api/services", body)
+        created["_action"] = "created"
+        output(created, args.json, lambda d: print(f"已新建服务：{d['title']} [id={d['id']}]"))
+
+
+def cmd_service_update(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    services = client.request("GET", "/api/services").get("items", [])
+    target = resolve_item_by_id_or_title(services, args.target, "服务")
+    body = build_service_payload(client, args, for_create=False)
+    if not body:
+        raise CLIError("请至少提供一个要更新的字段。")
+    updated = client.request("PATCH", f"/api/services/{urllib.parse.quote(target['id'])}", body)
+    output(updated, args.json, lambda d: print(f"已更新服务：{d['title']} [id={d['id']}]"))
+
+
+def cmd_service_rm(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    services = client.request("GET", "/api/services").get("items", [])
+    target = resolve_item_by_id_or_title(services, args.target, "服务")
+    client.request("DELETE", f"/api/services/{urllib.parse.quote(target['id'])}")
+    output({"deleted": True, "id": target["id"], "title": target["title"]}, args.json, lambda d: print(f"已删除服务：{d['title']} [id={d['id']}]"))
+
+
+# ---- Tools ---- #
+
+
+def cmd_tool_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    tools = client.request("GET", "/api/tools").get("items", [])
+    groups = {g["id"]: g["title"] for g in client.request("GET", "/api/tool-collections").get("items", [])}
+    if args.list_type == "discarded":
+        tools = [t for t in tools if t.get("discarded")]
+    elif args.list_type in ("using", "watchlist"):
+        tools = [t for t in tools if not t.get("discarded") and t.get("collection") == args.list_type]
+    if args.os:
+        norm_os = normalize_tool_os(args.os)
+        tools = [t for t in tools if t.get("os") == norm_os]
+    if args.query:
+        q = args.query.lower()
+        tools = [
+            t
+            for t in tools
+            if q in f"{t.get('title', '')} {t.get('category', '')} {t.get('url', '')} {groups.get(t.get('groupId') or '', '')}".lower()
+        ]
+    for t in tools:
+        t["groupTitle"] = groups.get(t.get("groupId") or "", "")
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("没有匹配的工具。")
+            return
+        for t in rows:
+            state = "弃用" if t.get("discarded") else ("正在使用" if t.get("collection") == "using" else "关注清单")
+            grp = f" [{t['groupTitle']}]" if t.get("groupTitle") else ""
+            url = f" -> {t['url']}" if t.get("url") else ""
+            print(f"- {t['title']}{grp} ({state} · {t.get('os')} · {t.get('category') or '未分类'}){url}  [id={t['id']}]")
+
+    output(tools, args.json, fmt)
+
+
+def build_tool_payload(client: WorkstationClient, args: argparse.Namespace, for_create: bool) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if for_create or args.title is not None:
+        body["title"] = (args.title or "").strip()
+    if args.list_type is not None:
+        body["collection"] = args.list_type
+    elif for_create:
+        body["collection"] = "watchlist"
+    if args.os is not None:
+        body["os"] = normalize_tool_os(args.os)
+    elif for_create:
+        body["os"] = "跨平台"
+    if args.category is not None:
+        body["category"] = args.category.strip()
+    elif for_create:
+        body["category"] = "效率"
+    if args.tool_url is not None:
+        body["url"] = args.tool_url.strip()
+    elif for_create:
+        body["url"] = ""
+    if args.icon_url is not None:
+        body["iconUrl"] = args.icon_url.strip()
+    if args.group is not None:
+        body["groupId"] = None if args.group == "" else resolve_tool_group_id(client, args.group, args.create_group)
+    return body
+
+
+def cmd_tool_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    body = build_tool_payload(client, args, for_create=True)
+    created = client.request("POST", "/api/tools", body)
+    output(created, args.json, lambda d: print(f"已添加工具：{d['title']} ({d['collection']}) [id={d['id']}]"))
+
+
+def cmd_tool_upsert(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    tools = client.request("GET", "/api/tools").get("items", [])
+    title_lower = args.title.strip().lower()
+    url_clean = (args.tool_url or "").strip().rstrip("/").lower()
+    existing = None
+    for t in tools:
+        t_url = str(t.get("url") or "").strip().rstrip("/").lower()
+        if str(t.get("title", "")).strip().lower() == title_lower or (url_clean and t_url == url_clean):
+            existing = t
+            break
+    if existing:
+        body = build_tool_payload(client, args, for_create=False)
+        body["title"] = args.title.strip()
+        updated = client.request("PATCH", f"/api/tools/{urllib.parse.quote(existing['id'])}", body)
+        updated["_action"] = "updated"
+        output(updated, args.json, lambda d: print(f"已更新已有工具：{d['title']} [id={d['id']}]"))
+    else:
+        body = build_tool_payload(client, args, for_create=True)
+        created = client.request("POST", "/api/tools", body)
+        created["_action"] = "created"
+        output(created, args.json, lambda d: print(f"已新建工具：{d['title']} ({d['collection']}) [id={d['id']}]"))
+
+
+def cmd_tool_update(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    tools = client.request("GET", "/api/tools").get("items", [])
+    target = resolve_item_by_id_or_title(tools, args.target, "工具")
+    body = build_tool_payload(client, args, for_create=False)
+    if not body:
+        raise CLIError("请至少提供一个要修改的字段。")
+    updated = client.request("PATCH", f"/api/tools/{urllib.parse.quote(target['id'])}", body)
+    output(updated, args.json, lambda d: print(f"已更新工具：{d['title']} [id={d['id']}]"))
+
+
+def cmd_tool_action(args: argparse.Namespace, action: str, verb: str) -> None:
+    client = build_client(args)
+    tools = client.request("GET", "/api/tools").get("items", [])
+    target = resolve_item_by_id_or_title(tools, args.target, "工具")
+    if action == "delete":
+        client.request("DELETE", f"/api/tools/{urllib.parse.quote(target['id'])}")
+        output({"deleted": True, "id": target["id"], "title": target["title"]}, args.json, lambda d: print(f"已删除工具：{d['title']} [id={d['id']}]"))
+        return
+    res = client.request("POST", f"/api/tools/{urllib.parse.quote(target['id'])}/{action}", {})
+    output(res, args.json, lambda d: print(f"已{verb}工具：{d['title']} [id={d['id']}]"))
+
+
+def cmd_tool_group_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/tool-collections").get("items", [])
+    output(
+        items,
+        args.json,
+        lambda rows: print("\n".join(f"- {g['title']} ({g.get('description') or '无说明'}) [id={g['id']}]" for g in rows) or "尚无工具集合。"),
+    )
+
+
+def cmd_tool_group_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    created = client.request("POST", "/api/tool-collections", {"title": args.title.strip(), "description": args.desc.strip()})
+    output(created, args.json, lambda d: print(f"已创建工具集合：{d['title']} [id={d['id']}]"))
+
+
+# ---- Tasks & Ideas ---- #
+
+
+def cmd_idea_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    created = client.request(
+        "POST",
+        "/api/tasks",
+        {
+            "title": args.title.strip(),
+            "status": "idea",
+            "date": beijing_today(),
+            "notes": args.notes.strip(),
+        },
+    )
+    output(created, args.json, lambda d: print(f"已记录想法：{d['title']} [id={d['id']}]"))
+
+
+def cmd_idea_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = [
+        t
+        for t in client.request("GET", "/api/tasks").get("items", [])
+        if t.get("status") == "idea" and (args.archived or not t.get("archived"))
+    ]
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("当前没有想法记录。")
+            return
+        for t in rows:
+            note = f" — {t['notes']}" if t.get("notes") else ""
+            print(f"- {t['title']}{note}  [id={t['id']}]")
+
+    output(items, args.json, fmt)
+
+
+def cmd_idea_promote(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    ideas = [t for t in client.request("GET", "/api/tasks").get("items", []) if t.get("status") == "idea" and not t.get("archived")]
+    target = resolve_item_by_id_or_title(ideas, args.target, "想法")
+    body: dict[str, Any] = {"status": "todo", "date": args.date or beijing_today()}
+    if args.priority:
+        body["priority"] = args.priority
+    updated = client.request("PATCH", f"/api/tasks/{urllib.parse.quote(target['id'])}", body)
+    output(updated, args.json, lambda d: print(f"已转为待办任务：{d['title']} ({d['date']}) [id={d['id']}]"))
+
+
+def cmd_task_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/tasks").get("items", [])
+    if not args.archived:
+        items = [t for t in items if not t.get("archived")]
+    if args.status == "active":
+        items = [t for t in items if t.get("status") in ("todo", "doing", "blocked")]
+    elif args.status != "all":
+        items = [t for t in items if t.get("status") == args.status]
+    if args.date:
+        items = [t for t in items if t.get("date") == args.date]
+    if args.query:
+        q = args.query.lower()
+        items = [t for t in items if q in f"{t.get('title', '')} {t.get('notes', '')}".lower()]
+
+    def fmt(rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            print("没有匹配的任务。")
+            return
+        for t in rows:
+            due = f" 截止:{t['due']}" if t.get("due") else ""
+            print(f"- [{t['status']}] {t['title']} ({t.get('priority', '中')} · 安排:{t.get('date', '-')}){due}  [id={t['id']}]")
+
+    output(items, args.json, fmt)
+
+
+def cmd_task_add(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    body: dict[str, Any] = {
+        "title": args.title.strip(),
+        "status": args.status,
+        "date": args.date or beijing_today(),
+        "due": args.due.strip(),
+        "priority": args.priority,
+        "notes": args.notes.strip(),
+    }
+    created = client.request("POST", "/api/tasks", body)
+    output(created, args.json, lambda d: print(f"已创建任务：{d['title']} [{d['status']} · {d['date']}] [id={d['id']}]"))
+
+
+def cmd_task_update(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/tasks").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "任务")
+    body: dict[str, Any] = {}
+    if args.title is not None:
+        body["title"] = args.title.strip()
+    if args.status is not None:
+        body["status"] = args.status
+    if args.date is not None:
+        body["date"] = args.date
+    if args.due is not None:
+        body["due"] = args.due.strip()
+    if args.priority is not None:
+        body["priority"] = args.priority
+    if args.notes is not None:
+        body["notes"] = args.notes.strip()
+    if not body:
+        raise CLIError("请至少提供一个要修改的字段。")
+    updated = client.request("PATCH", f"/api/tasks/{urllib.parse.quote(target['id'])}", body)
+    output(updated, args.json, lambda d: print(f"已更新任务：{d['title']} [{d['status']}] [id={d['id']}]"))
+
+
+def cmd_task_done(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/tasks").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "任务")
+    if target.get("status") == "idea":
+        raise CLIError("想法不能直接标记完成，请先执行 `workstation idea promote` 转为待办。")
+    updated = client.request("PATCH", f"/api/tasks/{urllib.parse.quote(target['id'])}", {"status": "done"})
+    output(updated, args.json, lambda d: print(f"已完成任务：{d['title']} [id={d['id']}]"))
+
+
+def cmd_task_archive(args: argparse.Namespace, restore: bool = False) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/tasks").get("items", [])
+    target = resolve_item_by_id_or_title(items, args.target, "任务")
+    act = "restore" if restore else "archive"
+    res = client.request("POST", f"/api/tasks/{urllib.parse.quote(target['id'])}/{act}", {})
+    verb = "恢复" if restore else "归档"
+    output(res, args.json, lambda d: print(f"已{verb}：{d['title']} [id={d['id']}]"))
+
+
+# -------------------------- Argument Parser -------------------------- #
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="workstation",
+        description="Workstation 个人工作台命令行工具（支持机器、服务库、工具库、个人任务与想法读写）。",
+    )
+    parser.add_argument("--url", help="覆盖 Workstation 地址（也可设 WORKSTATION_URL）")
+    parser.add_argument("--api-key", help="覆盖 Agent 访问密钥（也可设 WORKSTATION_API_KEY）")
+    parser.add_argument("--config", help="自定义配置文件路径（默认 ~/.config/workstation/config.json）")
+    parser.add_argument("--json", action="store_true", help="输出结构化 JSON，便于 Agent 或脚本解析")
+
+    sub = parser.add_subparsers(dest="domain", required=True)
+
+    # install-bin
+    p_bin = sub.add_parser("install-bin", help="将 workstation 软链安装到 ~/.local/bin/workstation")
+    p_bin.add_argument("--dest", default=str(DEFAULT_BIN_LINK), help="目标软链路径（默认 ~/.local/bin/workstation）")
+    p_bin.set_defaults(func=cmd_install_bin)
+
+    # config
+    p_cfg = sub.add_parser("config", help="管理连接配置并校验密钥权限")
+    cfg_sub = p_cfg.add_subparsers(dest="cfg_cmd", required=True)
+
+    c_set = cfg_sub.add_parser("set", help="写入服务地址与 Agent 访问密钥（0600 权限）")
+    c_set.add_argument("--url", dest="set_url", help="Workstation 服务地址，如 http://192.168.2.234:11201")
+    c_set.add_argument("--api-key", dest="set_api_key", help="系统设置中生成的 ws_pat_... 密钥")
+    c_set.set_defaults(func=cmd_config_set)
+
+    c_show = cfg_sub.add_parser("show", help="查看当前生效配置（密钥脱敏展示）")
+    c_show.set_defaults(func=cmd_config_show)
+
+    c_check = cfg_sub.add_parser("check", help="连接服务端验证密钥有效性、所属账号与权限范围")
+    c_check.set_defaults(func=cmd_config_check)
+
+    # machine
+    p_mac = sub.add_parser("machine", help="查询与管理机器台账")
+    mac_sub = p_mac.add_subparsers(dest="mac_cmd", required=True)
+
+    m_ls = mac_sub.add_parser("ls", help="列出机器台账")
+    m_ls.add_argument("--network", choices=["all", "internal", "public"], default="all")
+    m_ls.add_argument("-q", "--query", default="", help="按名称、IP 或系统搜索")
+    m_ls.set_defaults(func=cmd_machine_ls)
+
+    m_add = mac_sub.add_parser("add", help="登记新机器")
+    m_add.add_argument("title", help="机器名称")
+    m_add.add_argument("--ip", default="", help="主 IP 地址")
+    m_add.add_argument("--secondary-ip", default="", help="第二 IP 地址")
+    m_add.add_argument("--os", default="Linux", help="系统：Linux / macOS / Windows")
+    m_add.add_argument("--network", choices=["internal", "public"], default="internal", help="internal 或 public")
+    m_add.add_argument("--expires", default="", help="公网机器到期日 YYYY-MM-DD")
+    m_add.add_argument("--collection", default="", help="所属机器集合名称或 ID")
+    m_add.add_argument("--create-collection", action="store_true", help="集合不存在时自动创建")
+    m_add.add_argument("--notes", default="", help="机器备注说明")
+    m_add.set_defaults(func=cmd_machine_add)
+
+    m_up = mac_sub.add_parser("update", help="更新机器信息（支持按名称、IP 或 ID 指定）")
+    m_up.add_argument("target", help="机器名称、IP 或 ID")
+    m_up.add_argument("--title")
+    m_up.add_argument("--ip")
+    m_up.add_argument("--secondary-ip")
+    m_up.add_argument("--os")
+    m_up.add_argument("--network", choices=["internal", "public"])
+    m_up.add_argument("--expires")
+    m_up.add_argument("--collection", help="集合名称/ID；传空字符串解除归属")
+    m_up.add_argument("--create-collection", action="store_true")
+    m_up.add_argument("--notes")
+    m_up.set_defaults(func=cmd_machine_update)
+
+    m_rm = mac_sub.add_parser("rm", help="删除无关联服务的机器")
+    m_rm.add_argument("target", help="机器名称、IP 或 ID")
+    m_rm.set_defaults(func=cmd_machine_rm)
+
+    # service
+    p_svc = sub.add_parser("service", help="查询、登记或更新服务库")
+    svc_sub = p_svc.add_subparsers(dest="svc_cmd", required=True)
+
+    s_ls = svc_sub.add_parser("ls", help="列出自部署服务")
+    s_ls.add_argument("--machine", default="", help="按机器名称、IP（如 234）或 ID 筛选")
+    s_ls.add_argument("--category", default="", help="按分类筛选")
+    s_ls.add_argument("-q", "--query", default="", help="搜索关键词")
+    s_ls.set_defaults(func=cmd_service_ls)
+
+    for cmd_name, handler, desc in [
+        ("add", cmd_service_add, "新增一项服务记录"),
+        ("upsert", cmd_service_upsert, "按名称（及所属机器）匹配更新已有服务，不存在则新建（推荐 Agent 使用）"),
+    ]:
+        sp = svc_sub.add_parser(cmd_name, help=desc)
+        sp.add_argument("title", help="服务名称")
+        sp.add_argument("--machine", help="所属机器名称、IP 片段（如 234）或 ID")
+        sp.add_argument("--category", help="服务分类（默认：其他）")
+        sp.add_argument("--port", help="监听端口号")
+        sp.add_argument("--service-url", "--endpoint", dest="service_url", help="服务完整访问 URL（http/https）")
+        sp.add_argument("--desc", help="服务用途简介")
+        sp.set_defaults(func=handler)
+
+    s_up = svc_sub.add_parser("update", help="按服务名称或 ID 修改服务")
+    s_up.add_argument("target", help="服务名称或 ID")
+    s_up.add_argument("--title")
+    s_up.add_argument("--machine", help="机器名称/IP/ID；传空字符串解除关联")
+    s_up.add_argument("--category")
+    s_up.add_argument("--port")
+    s_up.add_argument("--service-url", "--endpoint", dest="service_url")
+    s_up.add_argument("--desc")
+    s_up.set_defaults(func=cmd_service_update)
+
+    s_rm = svc_sub.add_parser("rm", help="删除服务记录")
+    s_rm.add_argument("target", help="服务名称或 ID")
+    s_rm.set_defaults(func=cmd_service_rm)
+
+    # tool
+    p_tool = sub.add_parser("tool", help="查询、添加或整理工具库")
+    tool_sub = p_tool.add_subparsers(dest="tool_cmd", required=True)
+
+    t_ls = tool_sub.add_parser("ls", help="列出工具库条目")
+    t_ls.add_argument("--list", dest="list_type", choices=["all", "using", "watchlist", "discarded"], default="all")
+    t_ls.add_argument("--os", default="", help="按平台筛选：跨平台 / Mac / Windows / Web")
+    t_ls.add_argument("-q", "--query", default="", help="关键词搜索")
+    t_ls.set_defaults(func=cmd_tool_ls)
+
+    for cmd_name, handler, desc in [
+        ("add", cmd_tool_add, "添加新工具"),
+        ("upsert", cmd_tool_upsert, "按工具名称或 URL 匹配更新，不存在则新建（推荐 Agent 使用）"),
+    ]:
+        tp = tool_sub.add_parser(cmd_name, help=desc)
+        tp.add_argument("title", help="工具名称")
+        tp.add_argument("--list", dest="list_type", choices=["using", "watchlist"], help="归属清单：using（正在使用）或 watchlist（关注清单，默认）")
+        tp.add_argument("--os", help="平台：跨平台（默认）/ Mac / Windows / Web")
+        tp.add_argument("--category", help="工具分类（默认：效率）")
+        tp.add_argument("--tool-url", "--link", dest="tool_url", help="工具官网或仓库 URL（http/https）")
+        tp.add_argument("--icon-url", help="自定义图标 URL（可选）")
+        tp.add_argument("--group", help="所属工具集合名称或 ID")
+        tp.add_argument("--create-group", action="store_true", help="集合不存在时自动创建")
+        tp.set_defaults(func=handler)
+
+    t_up = tool_sub.add_parser("update", help="按名称或 ID 更新工具")
+    t_up.add_argument("target", help="工具名称或 ID")
+    t_up.add_argument("--title")
+    t_up.add_argument("--list", dest="list_type", choices=["using", "watchlist"])
+    t_up.add_argument("--os")
+    t_up.add_argument("--category")
+    t_up.add_argument("--tool-url", "--link", dest="tool_url")
+    t_up.add_argument("--icon-url")
+    t_up.add_argument("--group", help="工具集合名称/ID；传空字符串移出集合")
+    t_up.add_argument("--create-group", action="store_true")
+    t_up.set_defaults(func=cmd_tool_update)
+
+    for act_cmd, api_act, verb, help_txt in [
+        ("retain", "retain", "留用（移入正在使用）", "将关注清单中的工具移入正在使用"),
+        ("discard", "discard", "弃用", "将工具移入弃用列表"),
+        ("restore", "restore", "恢复", "从弃用列表恢复工具"),
+        ("rm", "delete", "删除", "永久删除工具记录"),
+    ]:
+        ap = tool_sub.add_parser(act_cmd, help=help_txt)
+        ap.add_argument("target", help="工具名称或 ID")
+        ap.set_defaults(func=lambda a, act=api_act, v=verb: cmd_tool_action(a, act, v))
+
+    t_grp = tool_sub.add_parser("group", help="查询或创建工具集合")
+    grp_sub = t_grp.add_subparsers(dest="grp_cmd", required=True)
+    g_ls = grp_sub.add_parser("ls", help="列出工具集合")
+    g_ls.set_defaults(func=cmd_tool_group_ls)
+    g_add = grp_sub.add_parser("add", help="创建工具集合")
+    g_add.add_argument("title", help="集合名称")
+    g_add.add_argument("--desc", default="", help="集合简介")
+    g_add.set_defaults(func=cmd_tool_group_add)
+
+    # idea
+    p_idea = sub.add_parser("idea", help="速记与流转个人想法")
+    idea_sub = p_idea.add_subparsers(dest="idea_cmd", required=True)
+
+    i_ls = idea_sub.add_parser("ls", help="列出想法记录")
+    i_ls.add_argument("--archived", action="store_true", help="包含已归档想法")
+    i_ls.set_defaults(func=cmd_idea_ls)
+
+    i_add = idea_sub.add_parser("add", help="速记一条新想法")
+    i_add.add_argument("title", help="想法内容标题")
+    i_add.add_argument("--notes", default="", help="补充上下文说明")
+    i_add.set_defaults(func=cmd_idea_add)
+
+    i_pro = idea_sub.add_parser("promote", help="将想法转为待办任务")
+    i_pro.add_argument("target", help="想法标题或 ID")
+    i_pro.add_argument("--date", help="安排日期 YYYY-MM-DD（默认北京今天）")
+    i_pro.add_argument("--priority", choices=["高", "中", "低"], help="优先级")
+    i_pro.set_defaults(func=cmd_idea_promote)
+
+    # task
+    p_task = sub.add_parser("task", help="查询与管理个人任务")
+    task_sub = p_task.add_subparsers(dest="task_cmd", required=True)
+
+    tk_ls = task_sub.add_parser("ls", help="列出个人任务")
+    tk_ls.add_argument("--status", choices=["active", "all", "todo", "doing", "blocked", "done", "idea"], default="active")
+    tk_ls.add_argument("--date", default="", help="按安排日期 YYYY-MM-DD 筛选")
+    tk_ls.add_argument("-q", "--query", default="", help="搜索关键词")
+    tk_ls.add_argument("--archived", action="store_true", help="包含已归档任务")
+    tk_ls.set_defaults(func=cmd_task_ls)
+
+    tk_add = task_sub.add_parser("add", help="新建个人待办任务")
+    tk_add.add_argument("title", help="任务标题")
+    tk_add.add_argument("--status", choices=["todo", "doing", "blocked"], default="todo")
+    tk_add.add_argument("--date", default="", help="安排日期 YYYY-MM-DD（默认北京今天）")
+    tk_add.add_argument("--due", default="", help="截止日期 YYYY-MM-DD（可选）")
+    tk_add.add_argument("--priority", choices=["高", "中", "低"], default="中")
+    tk_add.add_argument("--notes", default="", help="上下文与说明")
+    tk_add.set_defaults(func=cmd_task_add)
+
+    tk_up = task_sub.add_parser("update", help="更新任务字段或状态")
+    tk_up.add_argument("target", help="任务标题或 ID")
+    tk_up.add_argument("--title")
+    tk_up.add_argument("--status", choices=["idea", "todo", "doing", "blocked", "done"])
+    tk_up.add_argument("--date")
+    tk_up.add_argument("--due")
+    tk_up.add_argument("--priority", choices=["高", "中", "低"])
+    tk_up.add_argument("--notes")
+    tk_up.set_defaults(func=cmd_task_update)
+
+    tk_done = task_sub.add_parser("done", help="将任务标记为已完成")
+    tk_done.add_argument("target", help="任务标题或 ID")
+    tk_done.set_defaults(func=cmd_task_done)
+
+    tk_arc = task_sub.add_parser("archive", help="归档任务或想法")
+    tk_arc.add_argument("target", help="任务标题或 ID")
+    tk_arc.set_defaults(func=lambda a: cmd_task_archive(a, restore=False))
+
+    tk_res = task_sub.add_parser("restore", help="恢复已归档任务或想法")
+    tk_res.add_argument("target", help="任务标题或 ID")
+    tk_res.set_defaults(func=lambda a: cmd_task_archive(a, restore=True))
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    # Allow `--json` anywhere in the command line without subparser friction
+    global_json = False
+    cleaned: list[str] = []
+    for token in args_list:
+        if token == "--json":
+            global_json = True
+        else:
+            cleaned.append(token)
+
+    parser = build_parser()
+    args = parser.parse_args(cleaned)
+    if global_json:
+        args.json = True
+
+    try:
+        args.func(args)
+        return 0
+    except CLIError as err:
+        if getattr(args, "json", False):
+            print(json.dumps({"error": str(err)}, ensure_ascii=False), file=sys.stderr)
+        else:
+            print(f"错误：{err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
