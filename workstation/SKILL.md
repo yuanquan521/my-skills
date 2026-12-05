@@ -144,6 +144,10 @@ workstation edu task add "口算每日一页" --child 大宝 --subject 数学 --
 workstation edu done "口算每日一页"
 workstation edu undo "口算每日一页"
 workstation edu task rm "口算每日一页"
+
+# 学习记录（历史已完成记录查询与删除）
+workstation edu history ls --child 大宝
+workstation edu history rm <record-id>
 ```
 
 ### 8. Agent 目录：Skill / MCP / 工作流（需 `agent:read/write`）

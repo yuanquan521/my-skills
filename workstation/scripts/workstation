@@ -1172,14 +1172,14 @@ def cmd_edu_schedule(args: argparse.Namespace) -> None:
     client = build_client(args)
     day = args.date or beijing_today()
     data = client.request("GET", f"/api/learning-completions/schedule/{day}")
-    items = data.get("items", [])
+    items = data.get("tasks", [])
     if args.child:
         cid = normalize_child_id(args.child)
         items = [i for i in items if i.get("childId") == cid]
-        data["items"] = items
+        data["tasks"] = items
 
     def fmt(d: dict[str, Any]) -> None:
-        rows = d.get("items") or []
+        rows = d.get("tasks") or []
         print(f"学习安排 ({d.get('date')})：共 {len(rows)} 项")
         for item in rows:
             mark = "✓" if item.get("completed") else "○"
@@ -1202,6 +1202,38 @@ def cmd_edu_complete(args: argparse.Namespace, undo: bool = False) -> None:
     else:
         res = client.request("PUT", path, {})
         output(res, args.json, lambda d: print(f"已完成学习任务：{target['title']} ({day})"))
+
+
+def cmd_edu_history_ls(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    children = [normalize_child_id(args.child)] if args.child else ["older", "younger"]
+    records: list[dict[str, Any]] = []
+    for cid in children:
+        records.extend(client.request("GET", f"/api/learning-completions/history/{cid}").get("items", []))
+    if args.date:
+        records = [r for r in records if r.get("date") == args.date]
+    if args.query:
+        q = args.query.lower()
+        records = [r for r in records if q in (r.get("title") or "").lower()]
+    records.sort(key=lambda r: (r.get("date", ""), r.get("completedAt", "")), reverse=True)
+
+    def fmt(items: list[dict[str, Any]]) -> None:
+        print(f"学习记录：共 {len(items)} 条")
+        for r in items:
+            c_name = CHILD_LABELS.get(r.get("childId", ""), r.get("childId", ""))
+            print(f"  - [{c_name}] {r.get('date')} · {r.get('title') or '已完成的学习任务'} [id={r.get('id')}]")
+
+    output(records, args.json, fmt)
+
+
+def cmd_edu_history_rm(args: argparse.Namespace) -> None:
+    client = build_client(args)
+    deleted = client.request("POST", f"/api/learning-completions/{urllib.parse.quote(args.id)}/delete", {})
+    output(
+        deleted,
+        args.json,
+        lambda d: print(f"已删除学习记录：{d.get('title') or '已完成的学习任务'} ({d.get('date')}) [id={d.get('id')}]"),
+    )
 
 
 # ---- Agent Catalog: Skills ---- #
@@ -1852,6 +1884,17 @@ def build_parser() -> argparse.ArgumentParser:
     eu.add_argument("target", help="任务标题或 ID")
     eu.add_argument("--date", default="")
     eu.set_defaults(func=lambda a: cmd_edu_complete(a, undo=True))
+
+    eh = edu_sub.add_parser("history", help="查询与删除已完成的学习记录")
+    eh_sub = eh.add_subparsers(dest="eh_cmd", required=True)
+    eh_ls = eh_sub.add_parser("ls", help="列出学习记录")
+    eh_ls.add_argument("--child", default="", help="older(大宝) 或 younger(二宝)")
+    eh_ls.add_argument("--date", default="", help="按日期筛选 YYYY-MM-DD")
+    eh_ls.add_argument("-q", "--query", default="", help="按标题关键词筛选")
+    eh_ls.set_defaults(func=cmd_edu_history_ls)
+    eh_rm = eh_sub.add_parser("rm", help="按记录 ID 删除单条学习记录")
+    eh_rm.add_argument("id", help="学习记录 ID（可先通过 workstation edu history ls 查看）")
+    eh_rm.set_defaults(func=cmd_edu_history_rm)
 
     # skill
     p_sk = sub.add_parser("skill", help="查询与管理 Agent Skill 目录及集合")
