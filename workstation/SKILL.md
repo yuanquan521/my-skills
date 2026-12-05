@@ -98,16 +98,17 @@ workstation machine update 234 --notes "主力 Docker 与 PostgreSQL 节点"
 日期统一采用北京时间 `YYYY-MM-DD`（不传 `--date` 时默认为北京当天）。注意：**想法（`idea`）不能直接标记完成，须先 `promote` 转为待办（`todo`）**。
 
 ```bash
-# 速记一条想法 / 查看想法 / 转为待办
+# 速记一条想法 / 查看想法 / 删除想法
 workstation idea add "排查 OpenResty 静态资源缓存策略" --notes "避免发版后旧页面缓存"
 workstation idea ls
-workstation idea promote "排查 OpenResty 静态资源缓存策略" --priority 高
+workstation idea rm "排查 OpenResty 静态资源缓存策略"
 
-# 查询待办 / 新建待办 / 完成 / 归档
+# 查询待办 / 新建待办 / 完成 / 归档 / 删除
 workstation task ls
 workstation task add "核对月度数据库备份恢复" --priority 高 --due 2026-12-15
 workstation task done "核对月度数据库备份恢复"
 workstation task archive "核对月度数据库备份恢复"
+workstation task rm "核对月度数据库备份恢复"
 ```
 
 ### 5. 饮食集合（需 `life:read/write`）

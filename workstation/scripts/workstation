@@ -866,12 +866,24 @@ def cmd_task_done(args: argparse.Namespace) -> None:
 
 def cmd_task_archive(args: argparse.Namespace, restore: bool = False) -> None:
     client = build_client(args)
-    items = client.request("GET", "/api/tasks").get("items", [])
+    query = "/api/tasks?includeArchived=true" if restore else "/api/tasks"
+    items = client.request("GET", query).get("items", [])
     target = resolve_item_by_id_or_title(items, args.target, "任务")
     act = "restore" if restore else "archive"
     res = client.request("POST", f"/api/tasks/{urllib.parse.quote(target['id'])}/{act}", {})
     verb = "恢复" if restore else "归档"
     output(res, args.json, lambda d: print(f"已{verb}：{d['title']} [id={d['id']}]"))
+
+
+def cmd_task_rm(args: argparse.Namespace, only_ideas: bool = False) -> None:
+    client = build_client(args)
+    items = client.request("GET", "/api/tasks?includeArchived=true").get("items", [])
+    if only_ideas:
+        items = [t for t in items if t.get("status") == "idea"]
+    target = resolve_item_by_id_or_title(items, args.target, "想法" if only_ideas else "任务")
+    res = client.request("POST", f"/api/tasks/{urllib.parse.quote(target['id'])}/delete", {})
+    kind = "想法" if res.get("status") == "idea" else "任务"
+    output(res, args.json, lambda d: print(f"已删除{kind}：{d['title']} [id={d['id']}]"))
 
 
 # ---- Foods (饮食集合) ---- #
@@ -1736,6 +1748,10 @@ def build_parser() -> argparse.ArgumentParser:
     i_pro.add_argument("--priority", choices=["高", "中", "低"], help="优先级")
     i_pro.set_defaults(func=cmd_idea_promote)
 
+    i_rm = idea_sub.add_parser("rm", help="永久删除想法记录（含已归档）")
+    i_rm.add_argument("target", help="想法标题或 ID")
+    i_rm.set_defaults(func=lambda a: cmd_task_rm(a, only_ideas=True))
+
     # task
     p_task = sub.add_parser("task", help="查询与管理个人任务")
     task_sub = p_task.add_subparsers(dest="task_cmd", required=True)
@@ -1777,6 +1793,10 @@ def build_parser() -> argparse.ArgumentParser:
     tk_res = task_sub.add_parser("restore", help="恢复已归档任务或想法")
     tk_res.add_argument("target", help="任务标题或 ID")
     tk_res.set_defaults(func=lambda a: cmd_task_archive(a, restore=True))
+
+    tk_rm = task_sub.add_parser("rm", help="永久删除待办任务或想法（含已归档）")
+    tk_rm.add_argument("target", help="任务标题或 ID")
+    tk_rm.set_defaults(func=lambda a: cmd_task_rm(a, only_ideas=False))
 
     # food
     p_food = sub.add_parser("food", help="查询与管理饮食集合")
