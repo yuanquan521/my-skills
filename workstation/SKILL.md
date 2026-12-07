@@ -41,11 +41,12 @@ workstation config check
 workstation service ls
 workstation service ls --machine 234
 
-# 新增或更新服务（推荐）
+# 新增或更新服务（推荐；支持可选 --secondary-url 登记第二访问地址）
 workstation service upsert "WeKnora" \
   --machine 234 \
   --port 9001 \
   --service-url http://192.168.2.234:9001 \
+  --secondary-url https://weknora.example.com \
   --category 知识 \
   --desc "私有文档索引与知识检索入口"
 
@@ -123,11 +124,15 @@ workstation food restore "番茄炒蛋"
 
 ### 6. 旅游记录（需 `life:read/write`）
 
+- `--status`：`wish`（想去，默认）或 `visited`（已去）。
+- `--tags`：旅游地标签，多个用逗号分隔（如 `--tags "自驾,海边,慢旅行"`）；`update` 时传 `--tags ""` 可清空标签；查询支持 `--tag` 按标签筛选。
+
 ```bash
 workstation travel ls --status wish
+workstation travel ls --tag 自驾
 workstation travel recommend
-workstation travel upsert "大理" --status wish --start-month 3 --end-month 5 --highlights "洱海骑行、喜洲古镇" --plan "住双廊两天"
-workstation travel update "大理" --status visited
+workstation travel upsert "大理" --status wish --tags "自驾,海边,慢旅行" --start-month 3 --end-month 5 --highlights "洱海骑行、喜洲古镇" --plan "住双廊两天"
+workstation travel update "大理" --status visited --tags "自驾,海边,慢旅行,亲子"
 workstation travel rm "大理"
 ```
 

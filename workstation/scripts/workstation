@@ -499,7 +499,8 @@ def cmd_service_ls(args: argparse.Namespace) -> None:
         services = [
             s
             for s in services
-            if q in f"{s.get('title', '')} {s.get('port', '')} {s.get('url', '')} {s.get('category', '')} {s.get('description', '')}".lower()
+            if q
+            in f"{s.get('title', '')} {s.get('port', '')} {s.get('url', '')} {s.get('secondaryUrl', '')} {s.get('category', '')} {s.get('description', '')}".lower()
         ]
     for s in services:
         m = machines.get(s.get("machineId") or "")
@@ -514,7 +515,8 @@ def cmd_service_ls(args: argparse.Namespace) -> None:
             port = f":{s['port']}" if s.get("port") else ""
             cat = f"[{s.get('category') or '其他'}]"
             loc = f"@{s['machineTitle']}({s['machineIp']})" if s.get("machineTitle") else "@未关联机器"
-            url = f" -> {s['url']}" if s.get("url") else ""
+            urls = " | ".join(u for u in [s.get("url"), s.get("secondaryUrl")] if u)
+            url = f" -> {urls}" if urls else ""
             desc = f" — {s['description']}" if s.get("description") else ""
             print(f"- {s['title']}{port} {cat} {loc}{url}{desc}  [id={s['id']}]")
 
@@ -545,6 +547,10 @@ def build_service_payload(client: WorkstationClient, args: argparse.Namespace, f
         body["url"] = args.service_url.strip()
     elif for_create:
         body["url"] = ""
+    if getattr(args, "secondary_url", None) is not None:
+        body["secondaryUrl"] = args.secondary_url.strip()
+    elif for_create:
+        body["secondaryUrl"] = ""
     if args.desc is not None:
         body["description"] = args.desc.strip()
     elif for_create:
@@ -975,24 +981,46 @@ def resolve_travel_target(items: list[dict[str, Any]], ref: str) -> dict[str, An
     return next(i for i in items if i["id"] == matched["id"])
 
 
+def parse_travel_tags(raw: str) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in raw.replace("，", ",").split(","):
+        cleaned = part.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+    return out
+
+
 def cmd_travel_ls(args: argparse.Namespace) -> None:
     client = build_client(args)
     items = client.request("GET", "/api/travel-records").get("items", [])
     if args.status != "all":
         items = [t for t in items if t.get("status") == args.status]
+    if getattr(args, "tag", ""):
+        want_tag = args.tag.strip().lower()
+        items = [t for t in items if any(str(tag).strip().lower() == want_tag for tag in (t.get("tags") or []))]
     if args.query:
         q = args.query.lower()
-        items = [t for t in items if q in f"{t.get('place', '')} {t.get('highlights', '')} {t.get('plan', '')}".lower()]
+        items = [
+            t
+            for t in items
+            if q
+            in f"{t.get('place', '')} {' '.join(t.get('tags') or [])} {t.get('highlights', '')} {t.get('plan', '')}".lower()
+        ]
 
     def fmt(rows: list[dict[str, Any]]) -> None:
         if not rows:
             print("没有匹配的旅游记录。")
             return
         for t in rows:
-            st = "去过啦" if t.get("status") == "visited" else "心动想去"
+            st = "已去" if t.get("status") == "visited" else "想去"
             months = f" {t['startMonth']}-{t['endMonth']}月" if t.get("startMonth") and t.get("endMonth") else ""
+            tags = t.get("tags") or []
+            tag_str = " " + " ".join(f"#{tag}" for tag in tags) if tags else ""
             hl = f" — {t['highlights'][:40]}" if t.get("highlights") else ""
-            print(f"- {t['place']} [{st}{months}]{hl}  [id={t['id']}]")
+            print(f"- {t['place']} [{st}{months}]{tag_str}{hl}  [id={t['id']}]")
 
     output(items, args.json, fmt)
 
@@ -1020,6 +1048,10 @@ def build_travel_payload(args: argparse.Namespace, for_create: bool, version: in
         body["status"] = args.status
     elif for_create:
         body["status"] = "wish"
+    if getattr(args, "tags", None) is not None:
+        body["tags"] = parse_travel_tags(args.tags)
+    elif for_create:
+        body["tags"] = []
     if args.start_month is not None or args.end_month is not None:
         if (args.start_month is None) != (args.end_month is None):
             raise CLIError("--start-month 与 --end-month 必须成对提供。")
@@ -1660,7 +1692,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--machine", help="所属机器名称、IP 片段（如 234）或 ID")
         sp.add_argument("--category", help="服务分类（默认：其他）")
         sp.add_argument("--port", help="监听端口号")
-        sp.add_argument("--service-url", "--endpoint", dest="service_url", help="服务完整访问 URL（http/https）")
+        sp.add_argument("--service-url", "--endpoint", dest="service_url", help="服务主访问 URL（http/https）")
+        sp.add_argument("--secondary-url", dest="secondary_url", help="可选第二访问 URL（http/https，如内网/公网备用地址）")
         sp.add_argument("--desc", help="服务用途简介")
         sp.set_defaults(func=handler)
 
@@ -1671,6 +1704,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_up.add_argument("--category")
     s_up.add_argument("--port")
     s_up.add_argument("--service-url", "--endpoint", dest="service_url")
+    s_up.add_argument("--secondary-url", dest="secondary_url", help="第二访问 URL；传空字符串清除")
     s_up.add_argument("--desc")
     s_up.set_defaults(func=cmd_service_update)
 
@@ -1836,6 +1870,7 @@ def build_parser() -> argparse.ArgumentParser:
     trv_sub = p_trv.add_subparsers(dest="travel_cmd", required=True)
     tr_ls = trv_sub.add_parser("ls", help="列出旅游记录")
     tr_ls.add_argument("--status", choices=["all", "visited", "wish"], default="all")
+    tr_ls.add_argument("--tag", default="", help="按旅游地标签精确筛选")
     tr_ls.add_argument("-q", "--query", default="")
     tr_ls.set_defaults(func=cmd_travel_ls)
     tr_rec = trv_sub.add_parser("recommend", help="查看当月/下月时令出行推荐")
@@ -1844,6 +1879,7 @@ def build_parser() -> argparse.ArgumentParser:
         tp = trv_sub.add_parser(cname, help=desc)
         tp.add_argument("place", help="地点名称")
         tp.add_argument("--status", choices=["wish", "visited"])
+        tp.add_argument("--tags", help="旅游地标签，多个用逗号分隔（如：自驾,亲子,雪景）")
         tp.add_argument("--start-month", type=int)
         tp.add_argument("--end-month", type=int)
         tp.add_argument("--highlights")
@@ -1853,6 +1889,7 @@ def build_parser() -> argparse.ArgumentParser:
     tr_up.add_argument("target", help="地点名称或 ID")
     tr_up.add_argument("--place")
     tr_up.add_argument("--status", choices=["wish", "visited"])
+    tr_up.add_argument("--tags", help="旅游地标签，多个用逗号分隔；传空字符串清空标签")
     tr_up.add_argument("--start-month", type=int)
     tr_up.add_argument("--end-month", type=int)
     tr_up.add_argument("--clear-months", action="store_true")
