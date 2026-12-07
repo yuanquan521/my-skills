@@ -1,6 +1,6 @@
 ---
 name: ship
-description: 用户输入 /ship 时使用：把 Orca 子工作树的改动交给 bot:代码审核 审核，有问题让原子 agent 修复（最多 3 轮），通过后合并到 main、清理子分支与子工作树、推送远端，用户点名目标时再部署。
+description: 用户输入 /ship 时使用：把 Orca 子工作树的改动交给与子 agent 不同模型家族的审核 bot 审核，有问题让原子 agent 修复（最多 3 轮），通过后合并到 main、清理子分支与子工作树、推送远端，用户点名目标时再部署。
 ---
 
 # /ship
@@ -27,14 +27,25 @@ description: 用户输入 /ship 时使用：把 Orca 子工作树的改动交给
 3. 在子工作树确认：工作区干净、相对 main 有提交。有未提交改动时先让子 agent 提交，不替它提交。
 4. 找需求来源：提交信息里的 Issue 号、仓库规格文件、或派发时的任务说明。
 
-完成标准：工作树路径、分支、merge-base、子 agent dispatch、需求来源五项都已确定；任一项缺失且无法推断时问用户。
+完成标准：工作树路径、分支、merge-base、子 agent dispatch、需求来源、审核 bot 六项都已确定；任一项缺失且无法推断时问用户。
+
+### 选审核 bot
+
+审核 bot 与写代码的子 agent 必须是**不同模型家族**。按子 agent 的 agent/model（`worker-list` 的 `agent=` 字段，或派发时记录的模型）选：
+
+| 子 agent 的模型 | 审核 bot | bot 应运行在 |
+| --- | --- | --- |
+| GPT 家族（`codex`、`gpt-*`） | `bot:代码审核` | agy（`antigravity`）或 `claude`，模型 Claude Opus 5.5 (High) |
+| Claude 或 Gemini 家族（`claude-*`、`gemini-*`、`antigravity`） | `bot:代码审核-GPT` | `codex`，模型 GPT-6.2-Astra (high) |
+
+用 `ORCA bot list --json` 核对：选中的 bot 存在，且它的 `agent` 字段与子 agent 不属同一家族（`codex` 算 GPT；`antigravity`、`claude` 算非 GPT）。子 agent 模型无法判断、bot 不存在、或 bot 的 agent 与子 agent 同家族时：停止，告诉用户哪个 bot 需要在 Orca 的 bot 设置里建立或改成什么 agent 与模型。
 
 ## 2. 审核循环（上限 3 轮）
 
 每轮：
 
-1. 写审核请求文件，发给审核 bot：
-   `ORCA orchestration send --to bot:代码审核 --type question --subject "审核 <分支> 第 N 轮" --body-file <文件>`
+1. 写审核请求文件，发给上一步选定的审核 bot：
+   `ORCA orchestration send --to bot:<审核 bot> --type question --subject "审核 <分支> 第 N 轮" --body-file <文件>`
    请求内容：工作树绝对路径；`git -C <路径> diff --merge-base main` 与提交列表命令；需求来源；仓库的编码规范文件（CODING_STANDARDS.md、AGENTS.md 及其指向的文档）；上一轮问题清单（第 2、3 轮）。要求 bot 按两条轴（规范、需求）审核，回复第一行固定为 `结论: 通过` 或 `结论: 需修改`，问题逐条标注 `阻塞` 或 `建议`，并引用文件与行号。
 2. 结束本轮，等 bot 回复唤醒。
 3. 判定：没有 `阻塞` 项即为**通过**，进入第 3 步。有 `阻塞` 项：把阻塞项（附上建议项，标明可选）作为 handoff 发给原子 agent：
@@ -74,4 +85,4 @@ description: 用户输入 /ship 时使用：把 Orca 子工作树的改动交给
 
 ## 7. 报告
 
-一段话列出：审核轮数与每轮结论、合并提交号、清理结果、推送结果、部署目标与核验结果（或“未部署”）、Issue 状态、遗留问题。
+一段话列出：所用审核 bot、审核轮数与每轮结论、合并提交号、清理结果、推送结果、部署目标与核验结果（或“未部署”）、Issue 状态、遗留问题。
