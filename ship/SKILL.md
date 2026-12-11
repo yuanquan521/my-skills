@@ -41,14 +41,14 @@ description: 用户输入 /ship 时使用：对 Orca 子工作树做本地快检
 
 ### 选审核 bot
 
-审核 bot 与写代码的子 agent 必须分属**不同模型家族**（按上一步探测到的 `agent/model` 选，bot 具体模型以 Orca 的 bot 设置为准）：
+审核 bot 与写代码的子 agent 必须分属**不同模型家族**（优先按上一步探测到的 `model` 判定，无 `model` 时按 `agent` 判定；`pi` 等多模型 agent 必须看其实际 `model`，bot 具体模型以 Orca 的 bot 设置为准）：
 
-| 子 agent 所属家族 | 审核 bot | bot 应运行在 |
-| --- | --- | --- |
-| GPT 家族（`codex`、`gpt-*`） | `bot:代码审核` | `antigravity` 或 `claude`（非 GPT 模型） |
-| 非 GPT 家族（`claude-*`、`gemini-*`、`antigravity`） | `bot:代码审核-GPT` | `codex`（GPT 家族模型） |
+| 子 agent 所属家族 | 判定依据（`model` / `agent`） | 审核 bot | bot 应运行在 |
+| --- | --- | --- | --- |
+| GPT 家族 | `agent=codex`，或 `model` 含 `gpt-*`、`codex`、`o1`/`o3`/`o4` 等 OpenAI GPT/推理模型 | `bot:代码审核` | `antigravity` 或 `claude`（非 GPT 模型） |
+| 非 GPT 家族 | `agent=antigravity`/`claude`，或 `model` 为 `claude-*`、`gemini-*`、`glm-*`、`deepseek-*`、`kimi-*`、`minimax-*`、`qwen-*` 等明确的非 GPT 模型 | `bot:代码审核-GPT` | `codex`（GPT 家族模型） |
 
-用 `ORCA bot list --json` 核对：选中的 bot 存在，且其 `agent` 字段与子 agent 异族（`codex` 属 GPT；`antigravity`、`claude` 属非 GPT）。子 agent 家族无法判断、bot 不存在、或 bot 与子 agent 同家族时：停止，告知用户需在 Orca 的 bot 设置里新建或调整哪个 bot。
+用 `ORCA bot list --json` 核对：选中的 bot 存在，且其 `agent` 字段与子 agent 异族（`codex` 属 GPT；`antigravity`、`claude` 属非 GPT）。`pi` 等多模型 agent 未探测到具体 `model`、子 agent 家族无法判断、bot 不存在、或 bot 与子 agent 同家族时：停止，告知用户需确认模型或调整哪个 bot。
 
 ## 2. 审核循环（上限 3 轮）
 
