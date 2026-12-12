@@ -1,0 +1,1129 @@
+#!/usr/bin/env python3
+"""music-download — Zero-dependency CLI for the self-hosted musicdl web service.
+
+Default server: http://192.168.2.234:5000 (override via --url or MUSICDL_URL).
+Downloads are saved directly on the server's configured download_dir (/mnt/music).
+This tool intentionally never modifies server-wide settings (/api/sources or
+/api/settings/download_dir) and never deletes library files.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+DEFAULT_SERVER_URL = "http://192.168.2.234:5000"
+
+# Playable extensions recognized by the server's RESULT_EXT_TO_MIME.
+# Excludes encrypted DRM containers such as mflac, mgg, kgm, ncm, qmc*.
+PLAYABLE_EXTS = {"flac", "wav", "ape", "mp3", "m4a", "aac", "ogg"}
+LOSSLESS_EXTS = {"flac", "wav", "ape"}
+EXT_RANK = {
+    "flac": 60,
+    "wav": 55,
+    "ape": 50,
+    "m4a": 30,
+    "aac": 28,
+    "mp3": 25,
+    "ogg": 20,
+}
+
+SUPPORTED_SOURCES: dict[str, dict[str, str]] = {
+    "MiguMusicClient": {"short": "migu", "label": "咪咕音乐"},
+    "BodianMusicClient": {"short": "bodian", "label": "波点音乐"},
+    "KuwoMusicClient": {"short": "kuwo", "label": "酷我音乐"},
+    "QQMusicClient": {"short": "qq", "label": "QQ音乐"},
+    "NeteaseMusicClient": {"short": "netease", "label": "网易云音乐"},
+    "KugouMusicClient": {"short": "kugou", "label": "酷狗音乐"},
+    "FiveSingMusicClient": {"short": "fivesing", "label": "5SING"},
+}
+
+# Mainstream sources enabled by default:
+# - Excludes KugouMusicClient (consistently hits 35s watchdog timeout with 0 results)
+# - Excludes FiveSingMusicClient (amateur covers & accompaniments)
+MAINSTREAM_SOURCES = [
+    "MiguMusicClient",
+    "BodianMusicClient",
+    "KuwoMusicClient",
+    "QQMusicClient",
+    "NeteaseMusicClient",
+]
+
+FAST_SOURCES = [
+    "MiguMusicClient",
+    "BodianMusicClient",
+    "KuwoMusicClient",
+]
+
+ALL_SOURCES = list(SUPPORTED_SOURCES.keys())
+
+SOURCE_ALIASES: dict[str, str] = {
+    "migu": "MiguMusicClient",
+    "咪咕": "MiguMusicClient",
+    "咪咕音乐": "MiguMusicClient",
+    "migumusicclient": "MiguMusicClient",
+    "bodian": "BodianMusicClient",
+    "波点": "BodianMusicClient",
+    "波点音乐": "BodianMusicClient",
+    "bodianmusicclient": "BodianMusicClient",
+    "kuwo": "KuwoMusicClient",
+    "酷我": "KuwoMusicClient",
+    "酷我音乐": "KuwoMusicClient",
+    "kuwomusicclient": "KuwoMusicClient",
+    "qq": "QQMusicClient",
+    "qq音乐": "QQMusicClient",
+    "qqmusicclient": "QQMusicClient",
+    "netease": "NeteaseMusicClient",
+    "网易": "NeteaseMusicClient",
+    "网易云": "NeteaseMusicClient",
+    "网易云音乐": "NeteaseMusicClient",
+    "neteasemusicclient": "NeteaseMusicClient",
+    "kugou": "KugouMusicClient",
+    "酷狗": "KugouMusicClient",
+    "酷狗音乐": "KugouMusicClient",
+    "kugoumusicclient": "KugouMusicClient",
+    "fivesing": "FiveSingMusicClient",
+    "5sing": "FiveSingMusicClient",
+    "fivesingmusicclient": "FiveSingMusicClient",
+}
+
+ACCOMP_RE = re.compile(
+    r"(伴奏|instrumental|karaoke|卡拉\s*ok|消音版?|纯伴奏)",
+    re.IGNORECASE,
+)
+CLIP_RE = re.compile(
+    r"(试听版?|片段|铃声|彩铃|高潮版|\b\d{1,2}\s*秒)",
+    re.IGNORECASE,
+)
+DJ_RE = re.compile(
+    r"(\bdj\b|dj版|remix|慢摇|串烧|加快版?|降调版?|0\.[789]x|1\.[123]x)",
+    re.IGNORECASE,
+)
+LIVE_RE = re.compile(r"(\blive\b|现场版?|演唱会)", re.IGNORECASE)
+
+
+class CLIError(Exception):
+    pass
+
+
+def resolve_base_url(explicit: str | None) -> str:
+    raw = (explicit or os.environ.get("MUSICDL_URL") or DEFAULT_SERVER_URL).strip()
+    return raw.rstrip("/")
+
+
+def resolve_sources(spec: str | None) -> list[str] | None:
+    """Resolve --sources specification into canonical musicdl client names.
+
+    Returns None only when spec == 'server' (meaning omit `sources` param so
+    the server falls back to its own source_preferences.json).
+    """
+    if not spec or spec.strip().lower() in ("mainstream", "default"):
+        return list(MAINSTREAM_SOURCES)
+    key = spec.strip().lower()
+    if key == "fast":
+        return list(FAST_SOURCES)
+    if key == "all":
+        return list(ALL_SOURCES)
+    if key == "server":
+        return None
+
+    chosen: list[str] = []
+    for part in re.split(r"[,，\s]+", spec.strip()):
+        if not part:
+            continue
+        canonical = SOURCE_ALIASES.get(part.lower())
+        if not canonical:
+            valid = ", ".join(["mainstream", "fast", "all", "server"] + [v["short"] for v in SUPPORTED_SOURCES.values()])
+            raise CLIError(f"未知音源 '{part}'。可选值: {valid}")
+        if canonical not in chosen:
+            chosen.append(canonical)
+    if not chosen:
+        return list(MAINSTREAM_SOURCES)
+    return chosen
+
+
+def http_json(
+    base_url: str,
+    path: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    timeout: float = 10.0,
+) -> Any:
+    url = f"{base_url}{path}"
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as err:
+        body = ""
+        try:
+            body = err.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        detail = body
+        try:
+            parsed = json.loads(body)
+            if isinstance(parsed, dict) and parsed.get("error"):
+                detail = str(parsed["error"])
+        except Exception:
+            pass
+        raise CLIError(f"HTTP {err.code} ({path}): {detail or err.reason}") from err
+    except (urllib.error.URLError, TimeoutError, socket.timeout) as err:
+        raise CLIError(
+            f"无法连接音乐下载服务端 ({base_url})，请确认当前处于内网环境且 234 上的 musicdl-web.service 正常运行。({err})"
+        ) from err
+
+
+def preflight_check(base_url: str) -> dict[str, Any]:
+    dir_info = http_json(base_url, "/api/settings/download_dir", timeout=4.0)
+    sources_info = http_json(base_url, "/api/sources", timeout=4.0)
+    return {
+        "server_url": base_url,
+        "download_dir": dir_info.get("download_dir", ""),
+        "default_download_dir": dir_info.get("default", ""),
+        "sources": sources_info if isinstance(sources_info, list) else [],
+    }
+
+
+def parse_size_mb(raw: str | None) -> float:
+    if not raw:
+        return 0.0
+    text = str(raw).strip().upper()
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB)?$", text)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2) or "MB"
+    if unit == "GB":
+        return val * 1024.0
+    if unit == "KB":
+        return val / 1024.0
+    if unit == "B":
+        return val / (1024.0 * 1024.0)
+    return val
+
+
+def parse_duration_sec(raw: str | None) -> int:
+    if not raw:
+        return 0
+    text = str(raw).strip()
+    if text.isdigit():
+        return int(text)
+    parts = text.split(":")
+    if all(p.isdigit() for p in parts):
+        nums = [int(p) for p in parts]
+        if len(nums) == 3:
+            return nums[0] * 3600 + nums[1] * 60 + nums[2]
+        if len(nums) == 2:
+            return nums[0] * 60 + nums[1]
+    return 0
+
+
+def strip_book_quotes(text: str) -> str:
+    t = text.strip()
+    while len(t) >= 2 and (
+        (t[0] == "《" and t[-1] == "》")
+        or (t[0] == '"' and t[-1] == '"')
+        or (t[0] == "'" and t[-1] == "'")
+        or (t[0] == "“" and t[-1] == "”")
+    ):
+        t = t[1:-1].strip()
+    return t
+
+
+def normalize_text(text: str) -> str:
+    t = strip_book_quotes(text or "")
+    t = t.replace("（", "(").replace("）", ")").replace("【", "[").replace("】", "]")
+    t = re.sub(r"\s+", " ", t).strip().lower()
+    return t
+
+
+def compact_alnum(text: str) -> str:
+    """Compact normalized form stripping spaces and punctuation for fuzzy comparison."""
+    t = normalize_text(text)
+    return re.sub(r"[\s\-_·•.,，。!！?？:：;；'\"“”‘’()\[\]{}/\\]+", "", t)
+
+
+def extract_base_title(song_name: str) -> str:
+    """Extract core song title without parenthetical or trailing suffixes."""
+    t = normalize_text(song_name)
+    # Remove (...) and [...] suffixes/annotations
+    t = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", t)
+    # Remove trailing ' - Live' / ' - 伴奏' style annotations
+    t = re.sub(r"\s+-\s+(live|伴奏|instrumental|remix|dj.*)$", "", t, flags=re.IGNORECASE)
+    return t.strip()
+
+
+def split_artists(singers: str) -> list[str]:
+    t = normalize_text(singers)
+    if not t or t in ("未知艺人", "unknown"):
+        return []
+    t = re.sub(r"\s+(?:feat\.?|ft\.?|vs\.?|featuring)\s+", ",", t, flags=re.IGNORECASE)
+    parts = [p.strip() for p in re.split(r"[,，/、&＆;；+|]+", t) if p.strip()]
+    expanded: list[str] = []
+    for p in parts:
+        # Pure CJK multi-singer separated by spaces, e.g. "周杰伦 费玉清"
+        if re.match(r"^[\u4e00-\u9fff]+(?:\s+[\u4e00-\u9fff]+)+$", p):
+            expanded.extend( p.split() )
+        else:
+            expanded.append(p)
+    return [compact_alnum(x) for x in expanded if compact_alnum(x)]
+
+
+def classify_track(
+    track: dict[str, Any],
+    *,
+    query_text: str = "",
+    allow_clips: bool = False,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Validate and enrich a raw SSE track result.
+
+    Returns (accepted, reject_reason, enriched_track).
+    """
+    ext = str(track.get("ext") or "").lower().lstrip(".")
+    if ext not in PLAYABLE_EXTS:
+        return False, "unplayable_ext", track
+
+    song_name = str(track.get("song_name") or "").strip()
+    singers = str(track.get("singers") or "").strip()
+    album = str(track.get("album") or "").strip()
+    if album.upper() == "NULL":
+        album = ""
+
+    size_mb = parse_size_mb(track.get("file_size"))
+    duration_sec = parse_duration_sec(track.get("duration"))
+    is_lossless = ext in LOSSLESS_EXTS
+
+    wants_accomp = bool(ACCOMP_RE.search(query_text))
+    wants_clip = bool(CLIP_RE.search(query_text)) or allow_clips
+
+    combined_title = f"{song_name} {album}"
+    is_accomp = bool(ACCOMP_RE.search(combined_title))
+    if is_accomp and not wants_accomp:
+        return False, "accompaniment", track
+
+    is_clip_named = bool(CLIP_RE.search(song_name))
+    is_too_short = 0 < duration_sec < 65
+    is_tiny_lossless = is_lossless and (0 < size_mb < 7.0)
+    is_tiny_lossy = (not is_lossless) and (0 < size_mb < 1.5)
+
+    if not wants_clip and (is_clip_named or is_too_short or is_tiny_lossless or is_tiny_lossy):
+        return False, "preview_clip", track
+
+    is_dj = bool(DJ_RE.search(f"{song_name} {singers}"))
+    is_live = bool(LIVE_RE.search(f"{song_name} {album}"))
+
+    enriched = dict(track)
+    enriched["ext"] = ext
+    enriched["album"] = album
+    enriched["lossless"] = is_lossless
+    enriched["size_mb"] = round(size_mb, 2)
+    enriched["duration_sec"] = duration_sec
+    enriched["is_dj"] = is_dj
+    enriched["is_live"] = is_live
+    enriched["is_accompaniment"] = is_accomp
+    return True, "", enriched
+
+
+def match_and_score(
+    track: dict[str, Any],
+    *,
+    target_song: str | None = None,
+    target_artist: str | None = None,
+) -> tuple[bool, tuple[Any, ...]]:
+    """Check whether track matches target song/artist and compute ranking key (higher is better)."""
+    song_name = str(track.get("song_name") or "")
+    singers = str(track.get("singers") or "")
+    query_context = f"{target_song or ''} {target_artist or ''}"
+
+    wants_dj = bool(DJ_RE.search(query_context))
+    wants_live = bool(LIVE_RE.search(query_context))
+
+    title_tier = 1
+    if target_song:
+        want_full = compact_alnum(target_song)
+        want_base = compact_alnum(extract_base_title(target_song))
+        got_full = compact_alnum(song_name)
+        got_base = compact_alnum(extract_base_title(song_name))
+
+        if not want_base:
+            want_base = want_full
+
+        if got_full == want_full:
+            title_tier = 3  # Exact full title
+        elif got_base == want_base:
+            title_tier = 2  # Exact base title (e.g., "传奇 (Live)" or "传奇 (电影主题曲)")
+        elif want_base and (got_base.startswith(want_base) or want_base in got_base) and len(got_base) <= len(want_base) + 4:
+            title_tier = 1  # Minor suffix without brackets
+        else:
+            return False, ()
+
+    artist_tier = 1
+    if target_artist:
+        want_artists = split_artists(target_artist)
+        want_compact = compact_alnum(target_artist)
+        got_artists = split_artists(singers)
+        got_compact = compact_alnum(singers)
+
+        if want_artists and got_artists and set(want_artists) == set(got_artists):
+            artist_tier = 3  # Exact solo/group match
+        elif want_artists and all(w in got_artists for w in want_artists):
+            artist_tier = 2  # Collaboration containing requested artist(s)
+        elif want_compact and want_compact == got_compact:
+            artist_tier = 3
+        else:
+            return False, ()
+
+    # Penalize unwanted DJ/sped-up remixes heavily
+    dj_ok = 1 if (wants_dj or not track.get("is_dj")) else 0
+
+    # Lossless priority (core user requirement)
+    lossless_tier = 1 if track.get("lossless") else 0
+    ext_score = EXT_RANK.get(str(track.get("ext", "")), 0)
+
+    # Studio vs Live within the same quality tier
+    if wants_live:
+        live_pref = 1 if track.get("is_live") else 0
+    else:
+        live_pref = 0 if track.get("is_live") else 1
+
+    has_album = 1 if track.get("album") else 0
+    has_lyric = 1 if track.get("has_lyric") else 0
+    size_mb = float(track.get("size_mb") or 0.0)
+
+    score = (
+        dj_ok,
+        artist_tier,
+         1 if title_tier >= 2 else 0,
+        lossless_tier,
+        ext_score,
+        live_pref,
+        title_tier,
+        has_album,
+        has_lyric,
+        size_mb,
+    )
+    return True, score
+
+
+def display_lib_name(item: dict[str, Any]) -> str:
+    folder = str(item.get("source") or "").strip()
+    name = str(item.get("name") or "").strip()
+    return f"{folder}/{name}" if folder else name
+
+
+def fetch_library(base_url: str) -> list[dict[str, Any]]:
+    items = http_json(base_url, "/api/library", timeout=10.0)
+    if not isinstance(items, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "")
+        ext = os.path.splitext(name)[1].lstrip(".").lower()
+        size_bytes = int(item.get("size") or 0)
+        entry = dict(item)
+        entry["ext"] = ext
+        entry["lossless"] = ext in LOSSLESS_EXTS
+        entry["size_mb"] = round(size_bytes / (1024.0 * 1024.0), 2)
+        result.append(entry)
+    return result
+
+
+def strip_track_number(title: str) -> str:
+    return re.sub(r"^\s*\d{1,3}\s*[.、\-_]\s*", "", title or "").strip()
+
+
+def find_library_matches(
+    library: list[dict[str, Any]],
+    *,
+    song: str,
+    artist: str | None = None,
+) -> list[dict[str, Any]]:
+    want_base = compact_alnum(extract_base_title(song))
+    want_full = compact_alnum(song)
+    has_explicit_qualifier = want_full != want_base
+    want_artists = split_artists(artist) if artist else []
+
+    scored_matches: list[tuple[tuple[int, int, float], dict[str, Any]]] = []
+    for item in library:
+        raw_title = strip_track_number(str(item.get("title") or ""))
+        raw_artist = str(item.get("artist") or "")
+        folder = str(item.get("source") or "")
+
+        # Candidate (title, artist_context) pairs to support both "Song - Artist" and "Artist - Song"
+        pairs = [(raw_title, f"{raw_artist} {folder}".strip())]
+        if raw_artist:
+            pairs.append((strip_track_number(raw_artist), f"{raw_title} {folder}".strip()))
+
+        best_exact = -1
+        for cand_title, cand_artist_ctx in pairs:
+            got_full = compact_alnum(cand_title)
+            got_base = compact_alnum(extract_base_title(cand_title))
+            if has_explicit_qualifier:
+                if got_full != want_full:
+                    continue
+                exact_tier = 2
+            else:
+                if got_full == want_full:
+                    exact_tier = 2
+                elif got_base == want_base:
+                    exact_tier = 1
+                else:
+                    continue
+
+            if want_artists:
+                got_artists = split_artists(cand_artist_ctx)
+                cand_compact = compact_alnum(cand_artist_ctx)
+                if not all(w in got_artists or w in cand_compact for w in want_artists):
+                    continue
+            best_exact = max(best_exact, exact_tier)
+
+        if best_exact >= 0:
+            rank = (
+                1 if item.get("lossless") else 0,
+                best_exact,
+                float(item.get("size_mb") or 0.0),
+            )
+            scored_matches.append((rank, item))
+
+    scored_matches.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in scored_matches]
+
+
+def stream_search(
+    base_url: str,
+    keyword: str,
+    sources: list[str] | None,
+    *,
+    target_song: str | None = None,
+    target_artist: str | None = None,
+    early_stop_on_lossless: bool = False,
+    soft_wait_sec: float = 24.0,
+    hard_timeout_sec: float = 42.0,
+    allow_clips: bool = False,
+) -> dict[str, Any]:
+    """Stream SSE results from GET /api/search with smart early cutoff."""
+    params: dict[str, str] = {"q": keyword}
+    if sources:
+        params["sources"] = ",".join(sources)
+    url = f"{base_url}/api/search?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(url, headers={"Accept": "text/event-stream"})
+
+    raw_count = 0
+    rejected_counts: dict[str, int] = {}
+    accepted: list[dict[str, Any]] = []
+    source_status: dict[str, Any] = {}
+    started_sources: set[str] = set()
+    finished_sources: set[str] = set()
+
+    t0 = time.monotonic()
+    query_context = f"{keyword} {target_song or ''} {target_artist or ''}"
+
+    try:
+        with urllib.request.urlopen(req, timeout=hard_timeout_sec) as resp:
+            event_type = "message"
+            data_lines: list[str] = []
+
+            for raw_line in resp:
+                elapsed = time.monotonic() - t0
+                if elapsed > hard_timeout_sec:
+                    break
+
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line == "":
+                    if data_lines:
+                        payload_raw = "\n".join(data_lines)
+                        data_lines = []
+                        try:
+                            payload = json.loads(payload_raw)
+                        except ValueError:
+                            payload = {}
+
+                        if event_type == "source_start":
+                            src = str(payload.get("source") or "")
+                            if src:
+                                started_sources.add(src)
+                        elif event_type == "source_done":
+                            src = str(payload.get("source") or "")
+                            if src:
+                                finished_sources.add(src)
+                                source_status[src] = payload
+                        elif event_type == "source_error":
+                            src = str(payload.get("source") or "")
+                            if src:
+                                finished_sources.add(src)
+                                source_status[src] = {"error": payload.get("message", "error")}
+                        elif event_type == "result" and isinstance(payload, dict):
+                            raw_count += 1
+                            ok, reason, enriched = classify_track(
+                                payload,
+                                query_text=query_context,
+                                allow_clips=allow_clips,
+                            )
+                            if not ok:
+                                rejected_counts[reason] = rejected_counts.get(reason, 0) + 1
+                            else:
+                                matched, score = match_and_score(
+                                    enriched,
+                                    target_song=target_song,
+                                    target_artist=target_artist,
+                                )
+                                if not matched:
+                                    rejected_counts["unmatched"] = rejected_counts.get("unmatched", 0) + 1
+                                else:
+                                    enriched["_score"] = score
+                                    accepted.append(enriched)
+                        elif event_type == "done":
+                            break
+
+                        # Smart early-stop checks after FAST_SOURCES have had time to complete:
+                        fast_expected = started_sources.intersection(FAST_SOURCES)
+                        fast_all_done = bool(fast_expected) and fast_expected.issubset(finished_sources)
+
+                        if early_stop_on_lossless and fast_all_done and elapsed >= 10.0:
+                            # If we already have a non-DJ, studio (or requested-live) lossless match, stop waiting on hung sources
+                            has_ideal_lossless = any(
+                                t.get("lossless")
+                                and not t.get("is_dj")
+                                and (not t.get("is_live") or bool(LIVE_RE.search(query_context)))
+                                for t in accepted
+                            )
+                            if has_ideal_lossless:
+                                break
+
+                        if not early_stop_on_lossless and fast_all_done and elapsed >= soft_wait_sec and len(accepted) >= 3:
+                            break
+
+                    event_type = "message"
+                    continue
+
+                if line.startswith("event:"):
+                    event_type = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip(" "))
+    except (urllib.error.URLError, TimeoutError, socket.timeout) as err:
+        if not accepted:
+            raise CLIError(f"搜索请求超时或中断: {err}") from err
+
+    accepted.sort(key=lambda t: t["_score"], reverse=True)
+    for t in accepted:
+        t.pop("_score", None)
+
+    return {
+        "keyword": keyword,
+        "sources_queried": sources or ["(server_default)"],
+        "elapsed_sec": round(time.monotonic() - t0, 2),
+        "raw_results": raw_count,
+        "filtered_out": rejected_counts,
+        "source_status": source_status,
+        "tracks": accepted,
+    }
+
+
+def trigger_and_wait_download(
+    base_url: str,
+    token: str,
+    *,
+    timeout_sec: float = 180.0,
+    quiet: bool = False,
+) -> dict[str, Any]:
+    """POST /api/download and monitor SSE /api/download/<id>/progress until done or error."""
+    start_resp = http_json(
+        base_url,
+        "/api/download",
+        method="POST",
+        payload={"token": token},
+        timeout=10.0,
+    )
+    download_id = start_resp.get("download_id")
+    if not download_id:
+        raise CLIError(f"启动下载失败: {start_resp}")
+
+    progress_url = f"{base_url}/api/download/{urllib.parse.quote(str(download_id))}/progress"
+    req = urllib.request.Request(progress_url, headers={"Accept": "text/event-stream"})
+    t0 = time.monotonic()
+    last_rec: dict[str, Any] = {"download_id": download_id, "status": "starting"}
+
+    try:
+        with urllib.request.urlopen(req, timeout=45.0) as resp:
+            event_type = "message"
+            data_lines: list[str] = []
+            for raw_line in resp:
+                if time.monotonic() - t0 > timeout_sec:
+                    raise CLIError(f"下载超过 {int(timeout_sec)} 秒仍未完成 (download_id={download_id})")
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line == "":
+                    if data_lines:
+                        payload_raw = "\n".join(data_lines)
+                        data_lines = []
+                        try:
+                            payload = json.loads(payload_raw)
+                        except ValueError:
+                            payload = {}
+                        if event_type == "error":
+                            raise CLIError(f"下载进度异常: {payload.get('message') or payload}")
+                        if event_type == "progress" and isinstance(payload, dict):
+                            last_rec = payload
+                            status = payload.get("status")
+                            if status == "done":
+                                return {
+                                    "download_id": download_id,
+                                    "status": "done",
+                                    "name": payload.get("name", ""),
+                                    "path": payload.get("path", ""),
+                                    "bytes": int(payload.get("downloaded") or payload.get("total") or 0),
+                                    "size_mb": round(
+                                        int(payload.get("downloaded") or payload.get("total") or 0) / (1024.0 * 1024.0),
+                                        2,
+                                    ),
+                                    "elapsed_sec": round(time.monotonic() - t0, 2),
+                                }
+                            if status == "error":
+                                raise CLIError(f"服务端下载失败: {payload.get('message') or '未知错误'}")
+                    event_type = "message"
+                    continue
+                if line.startswith("event:"):
+                    event_type = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip(" "))
+    except (urllib.error.URLError, TimeoutError, socket.timeout) as err:
+        raise CLIError(f"监听下载进度中断: {err}") from err
+
+    raise CLIError(f"下载进度流提前结束，最后状态: {last_rec}")
+
+
+def deduplicate_candidates(
+    tracks: list[dict[str, Any]],
+    library: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Group tracks by (normalized song_name, normalized singers), keeping the highest-ranked track per version."""
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    alt_sources: dict[tuple[str, str], list[str]] = {}
+
+    for track in tracks:
+        key = (
+            compact_alnum(str(track.get("song_name") or "")),
+            compact_alnum(str(track.get("singers") or "")),
+        )
+        src_label = str(track.get("source_label") or track.get("source") or "")
+        if key not in grouped:
+            grouped[key] = dict(track)
+            alt_sources[key] = [src_label] if src_label else []
+        else:
+            if src_label and src_label not in alt_sources[key]:
+                alt_sources[key].append(src_label)
+
+    candidates: list[dict[str, Any]] = []
+    for idx, (key, item) in enumerate(grouped.items(), start=1):
+        lib_hits = find_library_matches(
+            library,
+            song=str(item.get("song_name") or ""),
+            artist=str(item.get("singers") or ""),
+        )
+        item["index"] = idx
+        item["available_sources"] = alt_sources[key]
+        item["in_library"] = bool(lib_hits)
+        item["library_files"] = [display_lib_name(h) for h in lib_hits]
+        candidates.append(item)
+    return candidates
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    base_url = resolve_base_url(args.url)
+    info = preflight_check(base_url)
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        print(f"服务端地址: {info['server_url']}")
+        print(f"入库目录:   {info['download_dir']}")
+        enabled = [f"{s.get('label')}({s.get('id')})" for s in info["sources"] if s.get("default")]
+        all_s = [f"{s.get('label')}({s.get('short')})" for s in info["sources"]]
+        print(f"服务端支持: {', '.join(all_s)}")
+        print(f"网页端默认: {', '.join(enabled)}")
+        print(f"CLI 默认源: {', '.join(SUPPORTED_SOURCES[s]['label'] for s in MAINSTREAM_SOURCES)}")
+    return 0
+
+
+def cmd_library(args: argparse.Namespace) -> int:
+    base_url = resolve_base_url(args.url)
+    preflight_check(base_url)
+    items = fetch_library(base_url)
+    kw = (args.query or "").strip()
+    if kw:
+        q_norm = compact_alnum(kw)
+        items = [
+            it
+            for it in items
+            if q_norm
+            in compact_alnum(
+                f"{it.get('source', '')} {it.get('name', '')} {it.get('title', '')} {it.get('artist', '')}"
+            )
+        ]
+    total = len(items)
+    if args.limit and args.limit > 0:
+        items = items[: args.limit]
+
+    if args.json:
+        print(json.dumps({"total": total, "items": items}, ensure_ascii=False, indent=2))
+    else:
+        print(f"曲库匹配 {total} 首（显示前 {len(items)} 首）：")
+        for idx, it in enumerate(items, start=1):
+            tag = "无损" if it.get("lossless") else it.get("ext", "").upper()
+            rel_name = f"{it['source']}/{it['name']}" if it.get("source") else it.get("name")
+            print(f"  {idx:2d}. [{tag}] {rel_name} ({it.get('size_mb')} MB)")
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    base_url = resolve_base_url(args.url)
+    info = preflight_check(base_url)
+    sources = resolve_sources(args.sources)
+
+    song = strip_book_quotes(args.song) if args.song else None
+    artist = args.artist.strip() if args.artist else None
+    keyword = (args.query or "").strip()
+    if not keyword:
+        parts = [p for p in (song, artist) if p]
+        keyword = " ".join(parts)
+    if not keyword:
+        raise CLIError("请提供搜索关键词或 --song")
+
+    res = stream_search(
+        base_url,
+        keyword,
+        sources,
+        target_song=song,
+        target_artist=artist,
+        early_stop_on_lossless=False,
+        soft_wait_sec=args.wait,
+        hard_timeout_sec=max(args.wait + 15.0, 42.0),
+        allow_clips=args.allow_clips,
+    )
+
+    # Automatic fallback to remaining sources if default mainstream search returned 0 tracks
+    if not res["tracks"] and (not args.sources or args.sources in ("mainstream", "default", "fast")):
+        remaining = [s for s in ALL_SOURCES if not sources or s not in sources]
+        if remaining:
+            fallback = stream_search(
+                base_url,
+                keyword,
+                remaining,
+                target_song=song,
+                target_artist=artist,
+                early_stop_on_lossless=False,
+                soft_wait_sec=36.0,
+                hard_timeout_sec=42.0,
+                allow_clips=args.allow_clips,
+            )
+            res["tracks"].extend(fallback["tracks"])
+            res["sources_queried"] = (sources or []) + remaining
+            res["elapsed_sec"] = round(res["elapsed_sec"] + fallback["elapsed_sec"], 2)
+
+    library = fetch_library(base_url)
+    if args.raw:
+        candidates = []
+        for idx, t in enumerate(res["tracks"][: args.limit], start=1):
+            item = dict(t)
+            item["index"] = idx
+            candidates.append(item)
+    else:
+        candidates = deduplicate_candidates(res["tracks"], library)[: args.limit]
+
+    distinct_artists = {compact_alnum(str(c.get("singers") or "")) for c in candidates if c.get("singers")}
+
+    out = {
+        "keyword": keyword,
+        "target_song": song,
+        "target_artist": artist,
+        "download_dir": info["download_dir"],
+        "sources_queried": res["sources_queried"],
+        "elapsed_sec": res["elapsed_sec"],
+        "raw_results": res["raw_results"],
+        "filtered_out": res["filtered_out"],
+        "distinct_artist_count": len(distinct_artists),
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+    }
+
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"搜索「{keyword}」完成（耗时 {out['elapsed_sec']}s，原始 {out['raw_results']} 条，"
+            f"聚合后 {len(candidates)} 个候选，涉及 {len(distinct_artists)} 位歌手）："
+        )
+        if not candidates:
+            print("  未找到符合条件的可播放曲目。")
+            return 0
+        for c in candidates:
+            q_tag = f"无损 {c['ext'].upper()}" if c.get("lossless") else c["ext"].upper()
+            album_str = f" | 专辑: {c['album']}" if c.get("album") else ""
+            lib_str = f" | [已入库: {', '.join(c['library_files'])}]" if c.get("in_library") else ""
+            dur_str = f" | {c['duration']}" if c.get("duration") else ""
+            print(
+                f"  {c['index']:2d}. {c['song_name']} - {c['singers']} "
+                f"[{q_tag} | {c['file_size']}{dur_str} | {c['source_label']}]{album_str}{lib_str} "
+                f"(token={c['token']})"
+            )
+    return 0
+
+
+def cmd_auto(args: argparse.Namespace) -> int:
+    base_url = resolve_base_url(args.url)
+    info = preflight_check(base_url)
+    song = strip_book_quotes(args.song)
+    artist = args.artist.strip()
+    if not song or not artist:
+        raise CLIError("auto 模式必须同时提供 --song <歌名> 和 --artist <歌手>")
+
+    library = fetch_library(base_url)
+    existing = find_library_matches(library, song=song, artist=artist)
+    existing_lossless = [it for it in existing if it.get("lossless")]
+
+    if existing_lossless and not args.overwrite:
+        best_existing = existing_lossless[0]
+        rel_existing = display_lib_name(best_existing)
+        result = {
+            "action": "skipped_existing_lossless",
+            "download_dir": info["download_dir"],
+            "existing_file": rel_existing,
+            "size_mb": best_existing.get("size_mb"),
+            "ext": best_existing.get("ext"),
+            "message": f"曲库 {info['download_dir']} 已存在无损版本：{rel_existing} ({best_existing.get('size_mb')} MB)，跳过重复下载。",
+        }
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(result["message"])
+        return 0
+
+    sources = resolve_sources(args.sources)
+    keyword = f"{song} {artist}"
+    res = stream_search(
+        base_url,
+        keyword,
+        sources,
+        target_song=song,
+        target_artist=artist,
+        early_stop_on_lossless=not args.full_wait,
+        soft_wait_sec=26.0,
+        hard_timeout_sec=42.0,
+        allow_clips=args.allow_clips,
+    )
+
+    if not res["tracks"] and (not args.sources or args.sources in ("mainstream", "default", "fast")):
+        remaining = [s for s in ALL_SOURCES if not sources or s not in sources]
+        if remaining:
+            fallback = stream_search(
+                base_url,
+                keyword,
+                remaining,
+                target_song=song,
+                target_artist=artist,
+                early_stop_on_lossless=True,
+                soft_wait_sec=36.0,
+                hard_timeout_sec=42.0,
+                allow_clips=args.allow_clips,
+            )
+            res["tracks"].extend(fallback["tracks"])
+
+    if not res["tracks"]:
+        raise CLIError(f"未搜到匹配「{song} - {artist}」的可播放曲目（已自动过滤加密格式、伴奏与试听片段）。")
+
+    chosen = res["tracks"][0]
+
+    # If chosen is lossy and library already has a lossy version, skip unless --overwrite
+    if not chosen.get("lossless") and existing and not args.overwrite:
+        best_existing = existing[0]
+        rel_existing = display_lib_name(best_existing)
+        result = {
+            "action": "skipped_existing_same_tier",
+            "download_dir": info["download_dir"],
+            "existing_file": rel_existing,
+            "size_mb": best_existing.get("size_mb"),
+            "ext": best_existing.get("ext"),
+            "message": (
+                f"本次搜索仅找到有损版本 ({chosen['ext'].upper()})，而曲库 {info['download_dir']} 中已存在 "
+                f"{rel_existing} ({best_existing.get('size_mb')} MB)，跳过重复下载。"
+            ),
+        }
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(result["message"])
+        return 0
+
+    if args.dry_run:
+        out = {
+            "action": "dry_run",
+            "download_dir": info["download_dir"],
+            "selected": chosen,
+            "existing_in_library": [e.get("name") for e in existing],
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            q_tag = f"无损 {chosen['ext'].upper()}" if chosen.get("lossless") else chosen["ext"].upper()
+            print(
+                f"[Dry-Run] 将下载: {chosen['song_name']} - {chosen['singers']} "
+                f"[{q_tag} | {chosen['file_size']} | {chosen['source_label']}] -> {info['download_dir']}"
+            )
+        return 0
+
+    # Try top candidates in order in case the #1 upstream CDN link fails
+    errors: list[str] = []
+    for candidate in res["tracks"][:3]:
+        try:
+            dl = trigger_and_wait_download(base_url, str(candidate["token"]))
+            out = {
+                "action": "downloaded",
+                "download_dir": info["download_dir"],
+                "selected": candidate,
+                "download": dl,
+                "upgraded_from": [e.get("name") for e in existing] if existing else [],
+            }
+            if args.json:
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            else:
+                q_tag = f"无损 {candidate['ext'].upper()}" if candidate.get("lossless") else candidate["ext"].upper()
+                print(
+                    f"已下载入库: {dl['path']} ({dl['size_mb']} MB, {q_tag}, 来源: {candidate['source_label']}, "
+                    f"耗时 {dl['elapsed_sec']}s)"
+                )
+            return 0
+        except CLIError as err:
+            errors.append(f"{candidate.get('source_label')}({candidate.get('ext')}): {err}")
+            continue
+
+    raise CLIError("候选音源下载均失败: " + "；".join(errors))
+
+
+def cmd_pick(args: argparse.Namespace) -> int:
+    base_url = resolve_base_url(args.url)
+    info = preflight_check(base_url)
+
+    try:
+        dl = trigger_and_wait_download(base_url, args.token.strip())
+        out = {
+            "action": "downloaded",
+            "mode": "direct_token",
+            "download_dir": info["download_dir"],
+            "download": dl,
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"已下载入库: {dl['path']} ({dl['size_mb']} MB, 耗时 {dl['elapsed_sec']}s)")
+        return 0
+    except CLIError as err:
+        # Seamless fallback if token expired in memory while waiting for user selection
+        if args.song and args.artist:
+            fallback_ns = argparse.Namespace(
+                url=args.url,
+                song=args.song,
+                artist=args.artist,
+                sources=args.sources,
+                overwrite=args.overwrite,
+                full_wait=False,
+                allow_clips=False,
+                dry_run=False,
+                json=args.json,
+            )
+            return cmd_auto(fallback_ns)
+        raise CLIError(f"{err}（提示：若间隔较久导致 token 过期，请附带 --song 与 --artist 或重新执行 auto/search）") from err
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--url", help=f"服务端地址（默认 {DEFAULT_SERVER_URL}，或环境变量 MUSICDL_URL）")
+    common.add_argument("--json", action="store_true", help="输出结构化 JSON")
+
+    parser = argparse.ArgumentParser(
+        prog="music-download",
+        description="在内网 234 自部署 musicdl 服务端搜索并下载音乐入库 (/mnt/music)",
+        parents=[common],
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    sub.add_parser("check", parents=[common], help="检查服务端连通性、入库路径与支持音源")
+
+    p_lib = sub.add_parser("library", parents=[common], help="查询服务端 /mnt/music 已入库曲目")
+    p_lib.add_argument("query", nargs="?", default="", help="可选过滤关键词（歌名或歌手）")
+    p_lib.add_argument("--limit", type=int, default=30, help="最多显示条数（默认 30，0 为不限）")
+
+    p_search = sub.add_parser("search", parents=[common], help="搜索候选曲目（默认按歌名+歌手聚合去重，无损优先）")
+    p_search.add_argument("query", nargs="?", default="", help="自由搜索词（或使用 --song / --artist）")
+    p_search.add_argument("--song", help="精确过滤目标歌名")
+    p_search.add_argument("--artist", help="精确过滤目标歌手")
+    p_search.add_argument(
+        "--sources",
+        default="mainstream",
+        help="音源范围: mainstream(默认5大源) | fast(咪咕/波点/酷我) | all(全部7源) | server | 逗号分隔别名",
+    )
+    p_search.add_argument("--limit", type=int, default=15, help="最多返回候选条数（默认 15）")
+    p_search.add_argument("--wait", type=float, default=22.0, help="快源完成后的最长等待秒数（默认 22）")
+    p_search.add_argument("--raw", action="store_true", help="不按歌手聚合去重，输出全量候选")
+    p_search.add_argument("--allow-clips", action="store_true", help="不过滤短试听片段")
+
+    p_auto = sub.add_parser("auto", parents=[common], help="明确指定「歌名 + 歌手」时，查重后按无损优先自动下载入库")
+    p_auto.add_argument("--song", required=True, help="目标歌名")
+    p_auto.add_argument("--artist", required=True, help="目标歌手")
+    p_auto.add_argument(
+        "--sources",
+        default="mainstream",
+        help="音源范围: mainstream(默认5大源) | fast | all | server | 逗号分隔别名",
+    )
+    p_auto.add_argument("--overwrite", action="store_true", help="曲库已存在同品质版本时仍重新下载覆盖")
+    p_auto.add_argument("--full-wait", action="store_true", help="命中无损后仍等待全部慢音源返回再择优")
+    p_auto.add_argument("--allow-clips", action="store_true", help="允许下载短试听片段")
+    p_auto.add_argument("--dry-run", action="store_true", help="仅测试选曲结果，不触发服务端落盘")
+
+    p_pick = sub.add_parser("pick", parents=[common], help="下载用户在候选列表中选定的曲目 token")
+    p_pick.add_argument("--token", required=True, help="search 输出的候选 token")
+    p_pick.add_argument("--song", help="候选歌名（当 token 过期时用于自动重搜回退）")
+    p_pick.add_argument("--artist", help="候选歌手（当 token 过期时用于自动重搜回退）")
+    p_pick.add_argument("--sources", default="mainstream", help="回退重搜时的音源范围")
+    p_pick.add_argument("--overwrite", action="store_true", help="回退重搜时允许覆盖已有曲库文件")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handlers = {
+        "check": cmd_check,
+        "library": cmd_library,
+        "search": cmd_search,
+        "auto": cmd_auto,
+        "pick": cmd_pick,
+    }
+    try:
+        return handlers[args.subcommand](args)
+    except CLIError as err:
+        if getattr(args, "json", False):
+            print(json.dumps({"error": str(err)}, ensure_ascii=False, indent=2))
+        else:
+            print(f"错误: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
