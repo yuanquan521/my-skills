@@ -325,7 +325,7 @@ def classify_track(
     if not wants_clip and (is_clip_named or is_too_short or is_tiny_lossless or is_tiny_lossy):
         return False, "preview_clip", track
 
-    is_dj = bool(DJ_RE.search(f"{song_name} {singers}"))
+    is_dj = bool(DJ_RE.search(f"{song_name} {singers} {album}"))
     is_live = bool(LIVE_RE.search(f"{song_name} {album}"))
 
     enriched = dict(track)
@@ -455,10 +455,11 @@ def find_library_matches(
     *,
     song: str,
     artist: str | None = None,
+    strict_qualifier: bool = True,
 ) -> list[dict[str, Any]]:
     want_base = compact_alnum(extract_base_title(song))
     want_full = compact_alnum(song)
-    has_explicit_qualifier = want_full != want_base
+    has_explicit_qualifier = strict_qualifier and (want_full != want_base)
     want_artists = split_artists(artist) if artist else []
 
     scored_matches: list[tuple[tuple[int, int, float], dict[str, Any]]] = []
@@ -476,6 +477,8 @@ def find_library_matches(
         for cand_title, cand_artist_ctx in pairs:
             got_full = compact_alnum(cand_title)
             got_base = compact_alnum(extract_base_title(cand_title))
+            if not want_base and not want_full:
+                continue
             if has_explicit_qualifier:
                 if got_full != want_full:
                     continue
@@ -483,7 +486,7 @@ def find_library_matches(
             else:
                 if got_full == want_full:
                     exact_tier = 2
-                elif got_base == want_base:
+                elif want_base and got_base == want_base:
                     exact_tier = 1
                 else:
                     continue
@@ -491,7 +494,13 @@ def find_library_matches(
             if want_artists:
                 got_artists = split_artists(cand_artist_ctx)
                 cand_compact = compact_alnum(cand_artist_ctx)
-                if not all(w in got_artists or w in cand_compact for w in want_artists):
+                if strict_qualifier:
+                    matched_artist = all(w in got_artists or w in cand_compact for w in want_artists)
+                else:
+                    matched_artist = any(
+                        w in got_artists or (len(w) >= 2 and w in cand_compact) for w in want_artists
+                    )
+                if not matched_artist:
                     continue
             best_exact = max(best_exact, exact_tier)
 
@@ -712,8 +721,14 @@ def trigger_and_wait_download(
 def deduplicate_candidates(
     tracks: list[dict[str, Any]],
     library: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Group tracks by (normalized song_name, normalized singers), keeping the highest-ranked track per version."""
+    *,
+    include_existing: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Group tracks by (normalized song_name, normalized singers), keeping the highest-ranked track per version.
+
+    By default excludes tracks already present in the server's /mnt/music library.
+    Returns (candidates, excluded_existing).
+    """
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
     alt_sources: dict[tuple[str, str], list[str]] = {}
 
@@ -731,18 +746,32 @@ def deduplicate_candidates(
                 alt_sources[key].append(src_label)
 
     candidates: list[dict[str, Any]] = []
-    for idx, (key, item) in enumerate(grouped.items(), start=1):
+    excluded_existing: list[dict[str, Any]] = []
+    for key, item in grouped.items():
         lib_hits = find_library_matches(
             library,
             song=str(item.get("song_name") or ""),
             artist=str(item.get("singers") or ""),
+            strict_qualifier=False,
         )
-        item["index"] = idx
+        lib_files = [display_lib_name(h) for h in lib_hits]
         item["available_sources"] = alt_sources[key]
         item["in_library"] = bool(lib_hits)
-        item["library_files"] = [display_lib_name(h) for h in lib_hits]
+        item["library_files"] = lib_files
+
+        if lib_hits and not include_existing:
+            excluded_existing.append(
+                {
+                    "song_name": item.get("song_name"),
+                    "singers": item.get("singers"),
+                    "library_files": lib_files,
+                }
+            )
+            continue
+
+        item["index"] = len(candidates) + 1
         candidates.append(item)
-    return candidates
+    return candidates, excluded_existing
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -837,14 +866,40 @@ def cmd_search(args: argparse.Namespace) -> int:
             res["elapsed_sec"] = round(res["elapsed_sec"] + fallback["elapsed_sec"], 2)
 
     library = fetch_library(base_url)
+    excluded_existing: list[dict[str, Any]] = []
     if args.raw:
         candidates = []
-        for idx, t in enumerate(res["tracks"][: args.limit], start=1):
+        for t in res["tracks"]:
+            lib_hits = find_library_matches(
+                library,
+                song=str(t.get("song_name") or ""),
+                artist=str(t.get("singers") or ""),
+                strict_qualifier=False,
+            )
+            lib_files = [display_lib_name(h) for h in lib_hits]
+            if lib_hits and not args.include_existing:
+                excluded_existing.append(
+                    {
+                        "song_name": t.get("song_name"),
+                        "singers": t.get("singers"),
+                        "library_files": lib_files,
+                    }
+                )
+                continue
             item = dict(t)
-            item["index"] = idx
+            item["in_library"] = bool(lib_hits)
+            item["library_files"] = lib_files
+            item["index"] = len(candidates) + 1
             candidates.append(item)
+            if args.limit and len(candidates) >= args.limit:
+                break
     else:
-        candidates = deduplicate_candidates(res["tracks"], library)[: args.limit]
+        all_candidates, excluded_existing = deduplicate_candidates(
+            res["tracks"],
+            library,
+            include_existing=args.include_existing,
+        )
+        candidates = all_candidates[: args.limit] if args.limit else all_candidates
 
     distinct_artists = {compact_alnum(str(c.get("singers") or "")) for c in candidates if c.get("singers")}
 
@@ -857,6 +912,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         "elapsed_sec": res["elapsed_sec"],
         "raw_results": res["raw_results"],
         "filtered_out": res["filtered_out"],
+        "excluded_existing_count": len(excluded_existing),
+        "excluded_existing": excluded_existing,
         "distinct_artist_count": len(distinct_artists),
         "candidate_count": len(candidates),
         "candidates": candidates,
@@ -865,12 +922,19 @@ def cmd_search(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
+        excl_note = f"，已排除曲库已有 {len(excluded_existing)} 首" if excluded_existing else ""
         print(
-            f"搜索「{keyword}」完成（耗时 {out['elapsed_sec']}s，原始 {out['raw_results']} 条，"
-            f"聚合后 {len(candidates)} 个候选，涉及 {len(distinct_artists)} 位歌手）："
+            f"搜索「{keyword}」完成（耗时 {out['elapsed_sec']}s，原始 {out['raw_results']} 条"
+            f"{excl_note}，剩余 {len(candidates)} 个新候选，涉及 {len(distinct_artists)} 位歌手）："
         )
         if not candidates:
-            print("  未找到符合条件的可播放曲目。")
+            if excluded_existing:
+                names = ", ".join(
+                    sorted({f for e in excluded_existing for f in (e.get("library_files") or [])})
+                )
+                print(f"  匹配到的版本均已在曲库 {info['download_dir']} 中：{names}")
+            else:
+                print("  未找到符合条件的可播放曲目。")
             return 0
         for c in candidates:
             q_tag = f"无损 {c['ext'].upper()}" if c.get("lossless") else c["ext"].upper()
@@ -1079,6 +1143,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_search.add_argument("--limit", type=int, default=15, help="最多返回候选条数（默认 15）")
     p_search.add_argument("--wait", type=float, default=22.0, help="快源完成后的最长等待秒数（默认 22）")
+    p_search.add_argument("--include-existing", action="store_true", help="保留曲库 /mnt/music 中已有的歌曲（默认自动排除）")
     p_search.add_argument("--raw", action="store_true", help="不按歌手聚合去重，输出全量候选")
     p_search.add_argument("--allow-clips", action="store_true", help="不过滤短试听片段")
 

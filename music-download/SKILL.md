@@ -27,17 +27,18 @@ description: 通过内网 234 自部署 musicdl 服务（http://192.168.2.234:50
 
 完成标准：返回 `action` 为 `downloaded`（含服务端落盘路径 `download.path`、大小、格式、音源）或 `skipped_existing_*`，向用户汇报入库文件名、格式音质、体积与音源。
 
-### 2. 只提供了「歌名」（未指定歌手）→ 先搜候选再让用户选
+### 2. 只提供了「歌名」（未指定歌手）→ 先搜未入库候选再让用户选
 
-1. 按歌名过滤搜索并按「歌名版本 + 歌手」聚合去重：
+1. 按歌名过滤搜索并按「歌名版本 + 歌手」聚合去重（**默认自动排除 `/mnt/music` 曲库中已有的歌曲**，仅当用户明确要求查看含已有曲目或升级旧版音质时才加 `--include-existing`）：
 
    ```bash
    <本SKILL所在目录>/scripts/music-download search --song "<歌名>" --json
    ```
 
-2. 根据返回的 `distinct_artist_count` 与 `candidates` 判断：
-   - **存在多个歌手版本（`distinct_artist_count > 1` 或存在多个版本候选）**：向用户列出编号候选清单（歌名、歌手、音质格式与大小、时长、音源、曲库是否已存在），等待用户指定编号或歌手，**不要自行替用户拍板下载**。
-   - **全网仅唯一歌手版本（`distinct_artist_count == 1` 且 `candidate_count == 1`）**：若尚未入库无损版，可直接进入下一步 `pick` 下载并告知所选歌手与音质。
+2. 根据返回的 `distinct_artist_count`、`candidates` 与 `excluded_existing` 判断：
+   - **若 `candidates` 为空且 `excluded_existing_count > 0`**：说明搜到的版本均已在 `/mnt/music` 曲库中，直接把 `excluded_existing` 里已有的文件名告知用户并结束。
+   - **存在多个未入库歌手版本（`distinct_artist_count > 1` 或 `candidate_count > 1`）**：向用户列出编号候选清单（歌名、歌手、音质格式与大小、时长、音源；若同时排除了已有版本可顺带说明已跳过哪些），等待用户指定编号或歌手，**不要自行替用户拍板下载**。
+   - **仅剩唯一未入库歌手版本（`distinct_artist_count == 1` 且 `candidate_count == 1`）**：若 `excluded_existing_count == 0`，可直接进入下一步 `pick` 下载并告知所选歌手与音质；若之前已排除了其它歌手的入库版本，仍先询问用户是否还要下这另一个版本。
 3. 用户选定某条候选后，使用该候选的 `token` 配合 `song`、`artist` 执行入库（`token` 有效期内直接秒下；若等待期间服务端内存 `token` 过期，脚本会自动按 `song + artist` 重新搜索并下载）：
 
    ```bash
@@ -61,7 +62,7 @@ description: 通过内网 234 自部署 musicdl 服务（http://192.168.2.234:50
      ```bash
      <本SKILL所在目录>/scripts/music-download search "<歌手>" --artist "<歌手>" --limit 20 --json
      ```
-2. 将搜出的候选列表展示给用户挑选（支持单选或多选）；若抽象主题词直接检索命中偏少，可结合音乐常识补充该曲风代表作并调用 `search` 核实可下载音源后一并列出。
+2. 脚本已默认剔除 `/mnt/music` 曲库中已有的歌曲，直接将未入库的新候选列表展示给用户挑选（支持单选或多选）；若抽象主题词直接检索命中偏少，可结合音乐常识补充该曲风代表作并调用 `search` 核实可下载音源后一并列出。
 3. **选定后的无损升级下载**：
    - 若用户选中的候选本身已是无损（`lossless: true`），直接调 `pick --token "<token>" --song "<song_name>" --artist "<singers>" --json` 秒下；
    - 若宽泛关键词下该候选仅命中了有损格式（`lossless: false`，因单音源每次仅取前 8 条结果），改调 `auto --song "<song_name>" --artist "<singers>" --json` 针对该单曲专搜一次，优先挖掘其它音源的无损版本入库。
