@@ -9,6 +9,7 @@ This tool intentionally never modifies server-wide settings (/api/sources or
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -523,6 +524,7 @@ def stream_search(
     *,
     target_song: str | None = None,
     target_artist: str | None = None,
+    prefer_artist: str | None = None,
     early_stop_on_lossless: bool = False,
     soft_wait_sec: float = 24.0,
     hard_timeout_sec: float = 42.0,
@@ -608,10 +610,15 @@ def stream_search(
 
                         if early_stop_on_lossless and fast_all_done and elapsed >= 10.0:
                             # If we already have a non-DJ, studio (or requested-live) lossless match, stop waiting on hung sources
+                            check_artist = prefer_artist or target_artist
                             has_ideal_lossless = any(
                                 t.get("lossless")
                                 and not t.get("is_dj")
                                 and (not t.get("is_live") or bool(LIVE_RE.search(query_context)))
+                                and (
+                                    not check_artist
+                                    or match_and_score(t, target_song=target_song, target_artist=check_artist)[0]
+                                )
                                 for t in accepted
                             )
                             if has_ideal_lossless:
@@ -846,25 +853,6 @@ def cmd_search(args: argparse.Namespace) -> int:
         allow_clips=args.allow_clips,
     )
 
-    # Automatic fallback to remaining sources if default mainstream search returned 0 tracks
-    if not res["tracks"] and (not args.sources or args.sources in ("mainstream", "default", "fast")):
-        remaining = [s for s in ALL_SOURCES if not sources or s not in sources]
-        if remaining:
-            fallback = stream_search(
-                base_url,
-                keyword,
-                remaining,
-                target_song=song,
-                target_artist=artist,
-                early_stop_on_lossless=False,
-                soft_wait_sec=36.0,
-                hard_timeout_sec=42.0,
-                allow_clips=args.allow_clips,
-            )
-            res["tracks"].extend(fallback["tracks"])
-            res["sources_queried"] = (sources or []) + remaining
-            res["elapsed_sec"] = round(res["elapsed_sec"] + fallback["elapsed_sec"], 2)
-
     library = fetch_library(base_url)
     excluded_existing: list[dict[str, Any]] = []
     if args.raw:
@@ -903,7 +891,7 @@ def cmd_search(args: argparse.Namespace) -> int:
 
     distinct_artists = {compact_alnum(str(c.get("singers") or "")) for c in candidates if c.get("singers")}
 
-    out = {
+    out: dict[str, Any] = {
         "keyword": keyword,
         "target_song": song,
         "target_artist": artist,
@@ -918,6 +906,12 @@ def cmd_search(args: argparse.Namespace) -> int:
         "candidate_count": len(candidates),
         "candidates": candidates,
     }
+    if not candidates and not excluded_existing:
+        out["fallback_action"] = "web_search_10_songs_then_batch_search"
+        out["fallback_hint"] = (
+            "5大音源无匹配结果：请使用联网搜索围绕用户需求获取 10 个相关歌名（尽量带歌手：'歌名 - 歌手'），"
+            "再调用 batch-search 回 5 大音源检索并选曲/下载。"
+        )
 
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -934,7 +928,7 @@ def cmd_search(args: argparse.Namespace) -> int:
                 )
                 print(f"  匹配到的版本均已在曲库 {info['download_dir']} 中：{names}")
             else:
-                print("  未找到符合条件的可播放曲目。")
+                print("  5 大音源未找到可播放曲目（请联网搜索 10 个相关歌名后使用 batch-search 回 5 大音源检索）。")
             return 0
         for c in candidates:
             q_tag = f"无损 {c['ext'].upper()}" if c.get("lossless") else c["ext"].upper()
@@ -992,24 +986,10 @@ def cmd_auto(args: argparse.Namespace) -> int:
         allow_clips=args.allow_clips,
     )
 
-    if not res["tracks"] and (not args.sources or args.sources in ("mainstream", "default", "fast")):
-        remaining = [s for s in ALL_SOURCES if not sources or s not in sources]
-        if remaining:
-            fallback = stream_search(
-                base_url,
-                keyword,
-                remaining,
-                target_song=song,
-                target_artist=artist,
-                early_stop_on_lossless=True,
-                soft_wait_sec=36.0,
-                hard_timeout_sec=42.0,
-                allow_clips=args.allow_clips,
-            )
-            res["tracks"].extend(fallback["tracks"])
-
     if not res["tracks"]:
-        raise CLIError(f"未搜到匹配「{song} - {artist}」的可播放曲目（已自动过滤加密格式、伴奏与试听片段）。")
+        raise CLIError(
+            f"5 大音源未搜到匹配「{song} - {artist}」的可播放曲目（请联网搜索核实歌名/获取 10 个相关候选歌名后再回 5 大音源检索下载）。"
+        )
 
     chosen = res["tracks"][0]
 
@@ -1077,6 +1057,181 @@ def cmd_auto(args: argparse.Namespace) -> int:
             continue
 
     raise CLIError("候选音源下载均失败: " + "；".join(errors))
+
+
+def parse_song_spec(raw_spec: str) -> tuple[str, str | None]:
+    """Parse an item like '赤伶 - HITA' or '1. 赤伶 - HITA' or '赤伶' into (song, artist|None)."""
+    cleaned = re.sub(r"^\s*\d{1,2}\s*[.、)\]]\s*", "", (raw_spec or "").strip())
+    parts = re.split(r"\s+[-—–]\s+", cleaned, maxsplit=1)
+    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+        return strip_book_quotes(parts[0]), strip_book_quotes(parts[1])
+    return strip_book_quotes(cleaned), None
+
+
+def cmd_batch_search(args: argparse.Namespace) -> int:
+    base_url = resolve_base_url(args.url)
+    info = preflight_check(base_url)
+    sources = resolve_sources(args.sources)
+    library = fetch_library(base_url)
+
+    specs: list[tuple[str, str, str | None]] = []
+    for raw_item in args.items:
+        song, artist = parse_song_spec(raw_item)
+        if song:
+            specs.append((raw_item.strip(), song, artist))
+    if not specs:
+        raise CLIError("请至少传入 1 个待搜索歌名（格式：'歌名 - 歌手' 或 '歌名'）")
+
+    t0 = time.monotonic()
+    excluded_existing: list[dict[str, Any]] = []
+    pending_jobs: list[tuple[int, str, str, str | None]] = []
+
+    for order_idx, (raw_item, song, artist) in enumerate(specs):
+        if artist and not args.include_existing:
+            lib_hits = find_library_matches(library, song=song, artist=artist, strict_qualifier=False)
+            if lib_hits:
+                excluded_existing.append(
+                    {
+                        "query": raw_item,
+                        "song_name": song,
+                        "singers": artist,
+                        "library_files": [display_lib_name(h) for h in lib_hits],
+                    }
+                )
+                continue
+        pending_jobs.append((order_idx, raw_item, song, artist))
+
+    def search_one(job: tuple[int, str, str, str | None]) -> tuple[int, str, str, str | None, list[dict[str, Any]]]:
+        order_idx, raw_item, song, artist = job
+        kw = f"{song} {artist}" if artist else song
+        try:
+            res = stream_search(
+                base_url,
+                kw,
+                sources,
+                target_song=song,
+                target_artist=None,
+                prefer_artist=artist,
+                early_stop_on_lossless=True,
+                soft_wait_sec=args.wait,
+                hard_timeout_sec=max(args.wait + 15.0, 38.0),
+            )
+            return order_idx, raw_item, song, artist, res["tracks"]
+        except CLIError:
+            return order_idx, raw_item, song, artist, []
+
+    workers = max(1, min(int(args.concurrency or 2), 4))
+    job_results: list[tuple[int, str, str, str | None, list[dict[str, Any]]]] = []
+    if pending_jobs:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            job_results = list(pool.map(search_one, pending_jobs))
+    job_results.sort(key=lambda r: r[0])
+
+    candidates: list[dict[str, Any]] = []
+    not_found: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for _, raw_item, song, artist, tracks in job_results:
+        if not tracks:
+            not_found.append(raw_item)
+            continue
+
+        # Filter out tracks already in library
+        fresh_tracks: list[dict[str, Any]] = []
+        hit_lib_files: list[str] = []
+        for t in tracks:
+            lib_hits = find_library_matches(
+                library,
+                song=str(t.get("song_name") or ""),
+                artist=str(t.get("singers") or ""),
+                strict_qualifier=False,
+            )
+            if lib_hits and not args.include_existing:
+                for h in lib_hits:
+                    name = display_lib_name(h)
+                    if name not in hit_lib_files:
+                        hit_lib_files.append(name)
+                continue
+            item = dict(t)
+            item["in_library"] = bool(lib_hits)
+            item["library_files"] = [display_lib_name(h) for h in lib_hits]
+            fresh_tracks.append(item)
+
+        if not fresh_tracks:
+            if hit_lib_files:
+                excluded_existing.append(
+                    {
+                        "query": raw_item,
+                        "song_name": song,
+                        "singers": artist or "",
+                        "library_files": hit_lib_files,
+                    }
+                )
+            else:
+                not_found.append(raw_item)
+            continue
+
+        # Prefer tracks matching the requested artist when provided; fallback to best version of the song
+        chosen: dict[str, Any] | None = None
+        if artist:
+            artist_matched: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+            for t in fresh_tracks:
+                ok, sc = match_and_score(t, target_song=song, target_artist=artist)
+                if ok:
+                    artist_matched.append((sc, t))
+            if artist_matched:
+                artist_matched.sort(key=lambda pair: pair[0], reverse=True)
+                chosen = artist_matched[0][1]
+
+        if chosen is None:
+            chosen = fresh_tracks[0]
+
+        dedup_key = (
+            compact_alnum(str(chosen.get("song_name") or "")),
+            compact_alnum(str(chosen.get("singers") or "")),
+        )
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        chosen = dict(chosen)
+        chosen["matched_from_query"] = raw_item
+        chosen["index"] = len(candidates) + 1
+        candidates.append(chosen)
+
+    elapsed = round(time.monotonic() - t0, 2)
+    out = {
+        "queried_count": len(specs),
+        "download_dir": info["download_dir"],
+        "sources_queried": sources or ["(server_default)"],
+        "elapsed_sec": elapsed,
+        "excluded_existing_count": len(excluded_existing),
+        "excluded_existing": excluded_existing,
+        "not_found_count": len(not_found),
+        "not_found": not_found,
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+    }
+
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        excl_note = f"，排除曲库已有 {len(excluded_existing)} 首" if excluded_existing else ""
+        miss_note = f"，未命中 {len(not_found)} 首" if not_found else ""
+        print(
+            f"批量检索 {len(specs)} 首歌完成（耗时 {elapsed}s{excl_note}{miss_note}，"
+            f"可用新候选 {len(candidates)} 首）："
+        )
+        for c in candidates:
+            q_tag = f"无损 {c['ext'].upper()}" if c.get("lossless") else c["ext"].upper()
+            album_str = f" | 专辑: {c['album']}" if c.get("album") else ""
+            dur_str = f" | {c['duration']}" if c.get("duration") else ""
+            print(
+                f"  {c['index']:2d}. {c['song_name']} - {c['singers']} "
+                f"[{q_tag} | {c['file_size']}{dur_str} | {c['source_label']}]{album_str} "
+                f"(token={c['token']})"
+            )
+    return 0
 
 
 def cmd_pick(args: argparse.Namespace) -> int:
@@ -1160,6 +1315,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--allow-clips", action="store_true", help="允许下载短试听片段")
     p_auto.add_argument("--dry-run", action="store_true", help="仅测试选曲结果，不触发服务端落盘")
 
+    p_batch = sub.add_parser(
+        "batch-search",
+        parents=[common],
+        help="将联网搜到的多首歌名（如 10 首 '歌名 - 歌手' 或 '歌名'）批量回 5 大音源检索最优无损候选",
+    )
+    p_batch.add_argument("items", nargs="+", help="待检索曲目列表，每项为 '歌名 - 歌手' 或 '歌名'")
+    p_batch.add_argument(
+        "--sources",
+        default="mainstream",
+        help="音源范围: mainstream(默认5大源) | fast | all | server | 逗号分隔别名",
+    )
+    p_batch.add_argument("--wait", type=float, default=18.0, help="单曲快源完成后的最长等待秒数（默认 18）")
+    p_batch.add_argument("--concurrency", type=int, default=2, help="并发搜索曲目数（默认 2，上限 4）")
+    p_batch.add_argument("--include-existing", action="store_true", help="保留曲库 /mnt/music 中已有的歌曲")
+
     p_pick = sub.add_parser("pick", parents=[common], help="下载用户在候选列表中选定的曲目 token")
     p_pick.add_argument("--token", required=True, help="search 输出的候选 token")
     p_pick.add_argument("--song", help="候选歌名（当 token 过期时用于自动重搜回退）")
@@ -1177,6 +1347,7 @@ def main(argv: list[str] | None = None) -> int:
         "check": cmd_check,
         "library": cmd_library,
         "search": cmd_search,
+        "batch-search": cmd_batch_search,
         "auto": cmd_auto,
         "pick": cmd_pick,
     }
