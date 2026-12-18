@@ -7,7 +7,7 @@
       "expected_output": "按单题完整解析模式完成 6 步解析与脚本精确验算（每千克 3 元，甲付给丙 8 元），默认读取 references/html-export.md 生成单文件离线 HTML 保存至 /Users/chengwei/Downloads/小学数学-<主题>解析.html；HTML 内容包含纯文本易读数学符号（零 LaTeX）、精准孩子错因诊断、两种适龄解法（推荐扩倍化份数法，不中途四舍五入）、反向验算表、头号陷阱警示、万能解题模板、家长启发问句与 4 道经精确验算的阶梯变式题（变式 4 含题干 + 升级思路点拨 + 答案）；对话中简洁回复最终答案、核心错因结论与可点击 file:// 链接。",
       "files": [],
       "expectations": [
-        "By default generates a single self-contained offline HTML file saved in /Users/chengwei/Downloads/ (using answer-me-with-html scripts/am.mjs with -o or fallback self-contained HTML) even though the user did not explicitly ask for HTML.",
+        "By default generates a single self-contained offline HTML file saved in /Users/chengwei/Downloads/ (preferring the wide-layout, large-font self-contained HTML template with click-to-reveal answers for practice/variations, or optional answer-me-with-html when appropriate) even though the user did not explicitly ask for HTML.",
         "Computes exact verified answers (每千克 3 元，甲应付给丙 8 元) without intermediate rounding and uses only readable plain-text math symbols with zero LaTeX syntax.",
         "Explicitly diagnoses the student's written mistake (treating 丙's 5 kg as the fair share instead of the average 25/3 kg, ignoring 乙's extra share, and rounding 10 ÷ 6).",
         "Includes two grade-appropriate methods, reverse verification, reusable template, parent coaching questions, and 4 verified stepped variations inside the HTML, and replies concisely in chat with core conclusion + clickable file:// link."
@@ -28,24 +28,24 @@
     {
       "id": 3,
       "prompt": "这是孩子今天作业里错的 3 道六年级题，一起帮我看看怎么讲：\n1. 一件衣服先涨价 10%，再降价 10%，现价是原价的百分之几？\n2. 从 1 楼爬到 6 楼用了 100 秒，照这样算，从 1 楼爬到 9 楼需要多少秒？\n3. 简便计算：125 × 32 × 25",
-      "expected_output": "进入多题批量解析模式（模式 2）：合并生成单个离线 HTML 保存至 /Users/chengwei/Downloads/小学数学-错题解析汇总-<日期或主题>.html，内含 3 题答案速查表（99%、160 秒、100000）、逐题精炼主解与头号易错点（不为每道题各自铺开 4 变式）、文末集中提炼核心思维与 2–4 道综合巩固变式，零 LaTeX 源码；对话中简洁给出 3 题答案速查与可点击 file:// 链接。",
+      "expected_output": "进入多题批量解析模式（模式 2）：合并生成单个自包含离线 HTML 保存至 /Users/chengwei/Downloads/小学数学-错题解析汇总-<日期或主题>.html（宽版面大字号，页面内每题思路与答案默认折叠并配顶部全部展开/收起按钮，避免提前剧透；逐题精炼主解与头号易错点，不为每道题各自铺开 4 变式，文末集中提炼核心思维与 2–4 道综合巩固变式，零 LaTeX 源码）；对话中简洁给出 3 题答案速查（99%、160 秒、100000）与可点击 file:// 链接。",
       "files": [],
       "expectations": [
-        "Bundles all 3 problems into a single self-contained offline HTML file saved under /Users/chengwei/Downloads/ by default.",
-        "Includes a concise answer summary covering all 3 verified answers (99%, 160 秒, 100000) and concise per-problem explanations/pitfalls without bloating into 12 separate variation questions.",
+        "Bundles all 3 problems into a single wide-layout, large-font self-contained offline HTML file saved under /Users/chengwei/Downloads/ by default.",
+        "Hides per-problem solutions and answers behind collapsible <details class=\"answer-box\"> blocks with top expand-all/collapse-all buttons in the HTML, without bloating into 12 separate variation questions.",
         "Consolidates a brief takeaway and 2–4 targeted practice variations at the end with zero LaTeX commands.",
-        "Replies concisely in chat with the answer summary and clickable file:// link."
+        "Replies concisely in chat with the verified answer summary (99%, 160 秒, 100000) and clickable file:// link."
       ]
     },
     {
       "id": 4,
       "prompt": "讲一下这道小升初几何题：\n一个长方形长 12 厘米、宽 8 厘米，连接长方形一条长边的中点和相对的两个顶点，组成一个三角形。求这个三角形的面积和剩下阴影部分的面积。",
-      "expected_output": "先完成精准求解与验算（长方形面积 96 平方厘米，三角形面积 48 平方厘米，剩下阴影面积 48 平方厘米，涉及一半模型）；默认读取 references/html-export.md 并通过 answer-me-with-html/scripts/am.mjs 搭配 -o 输出单文件 HTML 至 /Users/chengwei/Downloads/小学数学-长方形一半模型面积解析.html（使用 template: doc、theme: paper、style: off、lang: zh）；内含简洁内联 svg 几何示意图（非硬套柱状图）、两种解法、验算表、陷阱警示、通用模板与 4 阶梯变式，零 LaTeX 源码；对话简洁回复答案与 file:// 链接。",
+      "expected_output": "先完成精准求解与验算（长方形面积 96 平方厘米，三角形面积 48 平方厘米，剩下阴影面积 48 平方厘米，涉及一半模型）；默认读取 references/html-export.md 优先直接生成宽版面大字号自包含单文件 HTML 至 /Users/chengwei/Downloads/小学数学-长方形一半模型面积解析.html；内含大尺寸内联 SVG 几何示意图（题干图只标已知条件 12 厘米、8 厘米与中点，不剧透辅助线与答案数据）、两种解法、验算、陷阱警示、通用模板与 4 阶梯变式（变式答案默认点击展开），零 LaTeX 源码；对话简洁回复答案与 file:// 链接。",
       "files": [],
       "expectations": [
         "Verifies the math accurately (rectangle 96 cm², triangle 48 cm², remaining shaded area 48 cm² via 一半模型).",
-        "Reads references/html-export.md and outputs a single-file offline HTML to /Users/chengwei/Downloads/ via -o (using template: doc, theme: paper, style: off when calling am.mjs).",
-        "Includes a clean inline SVG diagram showing the rectangle, midpoint, and triangle rather than forcing an inappropriate bar/pie chart, with zero LaTeX syntax.",
+        "Reads references/html-export.md and outputs a wide-layout, large-font self-contained offline HTML to /Users/chengwei/Downloads/ directly by default.",
+        "Includes a clean, large inline SVG diagram showing only the known conditions (rectangle, 12 cm, 8 cm, midpoint, triangle) without spoiling auxiliary lines or answer values in the problem figure, with zero LaTeX syntax.",
         "Replies concisely with the core result and a clickable file:// link without pasting raw HTML into chat."
       ]
     },
